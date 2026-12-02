@@ -182,6 +182,7 @@ func TestManifestRejectionApplyAndEmptyDirectoryTightening(t *testing.T) {
 	o.WorkDir = workDir
 	o.CacheDir = cacheDir
 	o.Apply = "test: test // { passthru = {}; }"
+	o.OverrideInputs = []OverrideInput{{Input: "core", Target: "git+file:///synthetic/core?dir=infra"}}
 	o.RequestID = "apply-run"
 	o.CacheID = wire.ID()
 	o.CacheURL = f.url + "/files/capability-secret"
@@ -195,10 +196,15 @@ func TestManifestRejectionApplyAndEmptyDirectoryTightening(t *testing.T) {
 		}
 	}
 	evalArgs, err := os.ReadFile(evalArgsFile)
-	if err != nil || !strings.Contains(string(evalArgs), "((test: test // { passthru = {}; }) t)") {
-		t.Fatalf("apply expression not passed to nix eval: %s %v", string(evalArgs), err)
+	if err != nil || !strings.Contains(string(evalArgs), "--override-input\ncore\ngit+file:///synthetic/core?dir=infra\n") || !strings.Contains(string(evalArgs), "((test: test // { passthru = {}; }) t)") {
+		t.Fatalf("override-input or apply expression not passed to nix eval: %s %v", string(evalArgs), err)
 	}
 	o.CacheID = wire.ID()
+	o.OverrideInputs = []OverrideInput{{Input: "core", Target: "git+file:///synthetic/other"}}
+	if _, err := Prepare(context.Background(), o); err == nil {
+		t.Fatal("changed override-input reused saved evaluation")
+	}
+	o.OverrideInputs = []OverrideInput{{Input: "core", Target: "git+file:///synthetic/core?dir=infra"}}
 	o.Apply = "test: test"
 	if _, err := Prepare(context.Background(), o); err == nil {
 		t.Fatal("changed apply expression reused saved evaluation")

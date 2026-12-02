@@ -301,10 +301,11 @@ nix run github:hellodword/agents-misc#vm-test-submit -- \
   --config /absolute/client.yaml --smoke-project /absolute/project-dir --work-dir /absolute/retained/workspace
 nix run github:hellodword/agents-misc#vm-test-submit -- \
   --config /absolute/client.yaml --test '.#checks.x86_64-linux.integration' \
+  --override-input core 'git+file:///workspaces/nixos-config?dir=infra' \
   --apply 't: t' --timeout-seconds 3600 --evidence manifest
 ```
 
-The same workspace resumes its recorded request, optional `--apply` expression, evaluated derivation and accepted
+The same workspace resumes its recorded request, optional `--override-input` bindings, optional `--apply` expression, evaluated derivation and accepted
 job even after checkout changes or an interrupted reply. Pre-created empty owner-matched `--work-dir` and `--cache-dir` directories (`0750`/`0755`/`0775`) are tightened automatically to `0700`. An expired unaccepted
 upload gets a new reservation for that saved derivation. A fresh workspace and
 request produce a fresh test run. `--timeout-seconds` applies in both call forms;

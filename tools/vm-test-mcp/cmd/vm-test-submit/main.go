@@ -10,10 +10,56 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/submit"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
+
+type overrideInputsFlag struct {
+	items *[]submit.OverrideInput
+}
+
+func (f overrideInputsFlag) String() string { return "" }
+
+func (f overrideInputsFlag) Set(raw string) error {
+	input, target, ok := strings.Cut(raw, "=")
+	if !ok || input == "" || target == "" || strings.HasPrefix(input, "-") || strings.HasPrefix(target, "-") {
+		return errors.New("expected INPUT=REF")
+	}
+	*f.items = append(*f.items, submit.OverrideInput{Input: input, Target: target})
+	return nil
+}
+
+func normalizeArgs(args []string) ([]string, bool) {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if arg == "--override-input" || arg == "-override-input" {
+			if i+2 >= len(args) {
+				return nil, false
+			}
+			input, target := args[i+1], args[i+2]
+			if input == "" || target == "" || strings.Contains(input, "=") || strings.HasPrefix(input, "-") || strings.HasPrefix(target, "-") {
+				return nil, false
+			}
+			out = append(out, "--override-input="+input+"="+target)
+			i += 2
+			continue
+		}
+		out = append(out, arg)
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") &&
+			arg != "-version" && arg != "--version" && arg != "-h" && arg != "-help" && arg != "--help" && i+1 < len(args) {
+			i++
+			out = append(out, args[i])
+		}
+	}
+	return out, true
+}
 
 func main() { os.Exit(run()) }
 func run() int {
@@ -31,6 +77,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	f.StringVar(&o.Nix, "nix", "nix", "Nix executable in this container")
 	f.StringVar(&o.Test, "test", "", "locked project test flake attribute; with --config, omission selects the smoke test")
 	f.StringVar(&o.Apply, "apply", "", "optional Nix function applied to --test before driver observation")
+	f.Var(overrideInputsFlag{items: &o.OverrideInputs}, "override-input", "override a flake input without modifying flake.lock (--override-input INPUT REF, repeatable)")
 	f.StringVar(&o.RequestID, "request-id", "", "execution identity; generated in automatic mode, reused on retries")
 	f.StringVar(&o.CacheURL, "upload-url", "", "cache upload capability URL")
 	f.StringVar(&o.CacheID, "upload-id", "", "input upload ID")
@@ -38,7 +85,12 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	f.StringVar(&o.CacheDir, "cache-dir", "", "shared local export cache; defaults to the user cache directory")
 	f.Int64Var(&o.CacheBytes, "cache-bytes", 16<<30, "retained local export cache byte budget")
 	f.StringVar(&o.SigningKey, "signing-key", "", "optional cache signing key trusted by administrator")
-	if e := f.Parse(args); e != nil {
+	normalized, ok := normalizeArgs(args)
+	if !ok {
+		f.Usage()
+		return 2
+	}
+	if e := f.Parse(normalized); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
 			return 0
 		}
@@ -64,6 +116,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		(*configFile != "" && (o.CacheID != "" || o.CacheURL != "")) ||
 		(*evidence != "all" && *evidence != "manifest") ||
 		(o.Apply != "" && o.Test == "" && (*configFile == "" || o.WorkDir == "")) ||
+		(len(o.OverrideInputs) > 0 && o.Test == "" && (*configFile == "" || o.WorkDir == "")) ||
 		(*configFile == "" && (o.Test == "" || o.RequestID == "" || o.CacheID == "" || o.CacheURL == "" || o.WorkDir == "")) {
 		f.Usage()
 		return 2

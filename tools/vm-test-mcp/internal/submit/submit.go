@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,8 +20,14 @@ import (
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
+type OverrideInput struct {
+	Input  string `json:"input"`
+	Target string `json:"target"`
+}
+
 type Options struct {
 	Nix, Test, Apply, SmokeProject, SmokeFile, RequestID, CacheURL, CacheID, WorkDir, SigningKey, CacheDir string
+	OverrideInputs                                                                                         []OverrideInput
 	CacheBytes                                                                                             int64
 	Progress                                                                                               io.Writer
 }
@@ -58,6 +65,19 @@ func nixString(value string) string {
 		"\n", `\n`, "\r", `\r`, "\t", `\t`,
 	).Replace(value) + `"`
 }
+func validateOverrides(o Options) error {
+	if len(o.OverrideInputs) > 0 && o.SmokeProject != "" {
+		return usage("override-input requires an explicit --test attribute")
+	}
+	for _, ov := range o.OverrideInputs {
+		if ov.Input == "" || ov.Target == "" || strings.HasPrefix(ov.Input, "-") || strings.HasPrefix(ov.Target, "-") ||
+			!wire.ValidText(ov.Input, 256) || !wire.ValidText(ov.Target, 2048) {
+			return usage("invalid override-input arguments")
+		}
+	}
+	return nil
+}
+
 func Prepare(ctx context.Context, o Options) (map[string]any, error) {
 	if !requestIDPattern.MatchString(o.RequestID) || !wire.IDPattern.MatchString(o.CacheID) || (o.Test == "") == (o.SmokeProject == "") || strings.HasPrefix(o.Test, "-") {
 		return nil, usage("invalid request ID, cache ID or test attribute")
@@ -67,6 +87,9 @@ func Prepare(ctx context.Context, o Options) (map[string]any, error) {
 	}
 	if !wire.ValidText(o.Apply, 32768) {
 		return nil, usage("invalid apply expression")
+	}
+	if err := validateOverrides(o); err != nil {
+		return nil, err
 	}
 	identity := o.Test
 	if o.SmokeProject != "" {
@@ -109,16 +132,17 @@ func Prepare(ctx context.Context, o Options) (map[string]any, error) {
 	// A retry reuses the saved evaluated derivation, even if the project changed.
 	if old, e := os.ReadFile(metaFile); e == nil {
 		var saved struct {
-			RequestID   string   `json:"request_id"`
-			ExecutionID string   `json:"execution_id"`
-			Test        string   `json:"test"`
-			Apply       string   `json:"apply,omitempty"`
-			Metadata    Metadata `json:"metadata"`
+			RequestID      string          `json:"request_id"`
+			ExecutionID    string          `json:"execution_id"`
+			Test           string          `json:"test"`
+			Apply          string          `json:"apply,omitempty"`
+			OverrideInputs []OverrideInput `json:"override_inputs,omitempty"`
+			Metadata       Metadata        `json:"metadata"`
 		}
 		if e = wire.Decode(old, &saved); e != nil {
 			return nil, e
 		}
-		if saved.RequestID != o.RequestID || saved.Test != identity || saved.Apply != o.Apply || !wire.IDPattern.MatchString(saved.ExecutionID) {
+		if saved.RequestID != o.RequestID || saved.Test != identity || saved.Apply != o.Apply || !slices.Equal(saved.OverrideInputs, o.OverrideInputs) || !wire.IDPattern.MatchString(saved.ExecutionID) {
 			return nil, usage("work directory belongs to a different submission")
 		}
 		meta = saved.Metadata
@@ -147,6 +171,9 @@ func Prepare(ctx context.Context, o Options) (map[string]any, error) {
 			expression := `let project = builtins.getFlake ` + strings.ReplaceAll(string(project), "${", `\${`) + `; pkgs = import project.inputs.nixpkgs { system = builtins.currentSystem; }; test = pkgs.testers.runNixOSTest (import (builtins.toPath ` + strings.ReplaceAll(string(module), "${", `\${`) + `)); in (` + Expression(executionID) + `) test`
 			args = append(args, "--impure", "--expr", expression)
 		} else {
+			for _, ov := range o.OverrideInputs {
+				args = append(args, "--override-input", ov.Input, ov.Target)
+			}
 			args = append(args, "--apply", ApplyExpression(executionID, o.Apply), o.Test)
 		}
 		cmd := exec.CommandContext(ctx, o.Nix, args...)
@@ -169,6 +196,9 @@ func Prepare(ctx context.Context, o Options) (map[string]any, error) {
 		record := map[string]any{"request_id": o.RequestID, "execution_id": executionID, "test": identity, "metadata": meta}
 		if o.Apply != "" {
 			record["apply"] = o.Apply
+		}
+		if len(o.OverrideInputs) > 0 {
+			record["override_inputs"] = o.OverrideInputs
 		}
 		data := wire.JSON(record)
 		temporary := metaFile + "." + wire.ID() + ".partial"

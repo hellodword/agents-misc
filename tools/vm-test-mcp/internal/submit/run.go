@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/safefs"
@@ -28,17 +29,18 @@ type RunOptions struct {
 
 // run.json contains retry identities and receipts, never bearer/capability tokens.
 type runRecord struct {
-	Endpoint       string         `json:"endpoint"`
-	RequestID      string         `json:"request_id"`
-	Test           string         `json:"test"`
-	Apply          string         `json:"apply,omitempty"`
-	SmokeProject   string         `json:"smoke_project"`
-	TimeoutSeconds int            `json:"timeout_seconds"`
-	CacheAttempt   int            `json:"cache_attempt"`
-	CacheID        string         `json:"upload_id,omitempty"`
-	Submission     map[string]any `json:"submission,omitempty"`
-	TaskID         string         `json:"execution_id,omitempty"`
-	ReleaseInputs  bool           `json:"release_inputs,omitempty"`
+	Endpoint       string          `json:"endpoint"`
+	RequestID      string          `json:"request_id"`
+	Test           string          `json:"test"`
+	Apply          string          `json:"apply,omitempty"`
+	OverrideInputs []OverrideInput `json:"override_inputs,omitempty"`
+	SmokeProject   string          `json:"smoke_project"`
+	TimeoutSeconds int             `json:"timeout_seconds"`
+	CacheAttempt   int             `json:"cache_attempt"`
+	CacheID        string          `json:"upload_id,omitempty"`
+	Submission     map[string]any  `json:"submission,omitempty"`
+	TaskID         string          `json:"execution_id,omitempty"`
+	ReleaseInputs  bool            `json:"release_inputs,omitempty"`
 }
 
 type receipt struct {
@@ -168,12 +170,15 @@ func Run(ctx context.Context, o RunOptions) (json.RawMessage, error) {
 	if !wire.ValidText(o.Apply, 32768) {
 		return nil, usage("invalid apply expression")
 	}
+	if err := validateOverrides(o.Options); err != nil {
+		return nil, err
+	}
 	root, err := safefs.ClientPrivate(o.WorkDir, true)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	j := runRecord{Endpoint: o.Endpoint, RequestID: o.RequestID, Test: o.Test, Apply: o.Apply, SmokeProject: o.SmokeProject, TimeoutSeconds: o.TimeoutSeconds}
+	j := runRecord{Endpoint: o.Endpoint, RequestID: o.RequestID, Test: o.Test, Apply: o.Apply, OverrideInputs: o.OverrideInputs, SmokeProject: o.SmokeProject, TimeoutSeconds: o.TimeoutSeconds}
 	if old, err := root.Read("run.json", 1<<20); err == nil {
 		if err := wire.Decode(old, &j); err != nil {
 			return nil, err
@@ -186,8 +191,11 @@ func Run(ctx context.Context, o RunOptions) (json.RawMessage, error) {
 			if o.Apply == "" {
 				o.Apply = j.Apply
 			}
+			if len(o.OverrideInputs) == 0 {
+				o.OverrideInputs = j.OverrideInputs
+			}
 		}
-		if j.Endpoint != o.Endpoint || j.Test != o.Test || j.Apply != o.Apply || j.SmokeProject != o.SmokeProject || j.TimeoutSeconds != o.TimeoutSeconds || o.RequestID != "" && j.RequestID != o.RequestID {
+		if j.Endpoint != o.Endpoint || j.Test != o.Test || j.Apply != o.Apply || !slices.Equal(j.OverrideInputs, o.OverrideInputs) || j.SmokeProject != o.SmokeProject || j.TimeoutSeconds != o.TimeoutSeconds || o.RequestID != "" && j.RequestID != o.RequestID {
 			return nil, usage("work-dir belongs to a different submission; reuse its original arguments")
 		}
 	} else if !os.IsNotExist(err) {

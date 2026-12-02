@@ -2,7 +2,7 @@
   description = "agents-misc";
 
   inputs = {
-    core.url = "git+https://github.com/hellodword/nixos-config.git?ref=master&dir=infra";
+    core.url = "github:hellodword/nixos-config/master?dir=infra";
     nixpkgs.follows = "core/nixpkgs";
     treefmt-nix.follows = "core/treefmt-nix";
   };

@@ -686,8 +686,7 @@ external-value conflict. There is no arbitrary extradata or generic VM-settings 
 uses a minimal YAML file with `endpoint` and `token`, prepares/uploads inputs,
 submits, observes and downloads evidence. `--test REF --upload-id ID --upload-url
 URL` prepares an existing upload and emits public `nix_job_create` arguments.
-Optional `--apply EXPR` transforms the `--test` attribute before driver observation
-and is recorded in `submission.json`. Empty owner-matched `--work-dir` and
+Optional repeatable `--override-input INPUT REF` overrides flake inputs for `--test` evaluation without modifying `flake.lock`, and optional `--apply EXPR` transforms the `--test` attribute before driver observation; both are recorded in `submission.json` (and `run.json` in automatic mode). Empty owner-matched `--work-dir` and
 `--cache-dir` directories created with standard `mkdir` permissions (`0750`/`0755`/`0775`)
 are tightened automatically to `0700`. Non-200 manifest and object upload responses
 surface bounded structured `wire.Error` diagnostics without disclosing capability URLs.
