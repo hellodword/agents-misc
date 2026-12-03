@@ -3,19 +3,25 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import ExitStack, contextmanager, suppress
 
 METER_DIR = os.path.expanduser(
     os.environ.get("AGY_METER_DIR", "~/.gemini/antigravity-cli/meter")
 )
 DB_PATH = os.path.join(METER_DIR, "metrics.db")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# Leave headroom in Linux's 108-byte sockaddr_un.sun_path.
+MAX_SOCKET_PATH_BYTES = 100
 
 AF_NETLINK = getattr(socket, "AF_NETLINK", 16)
 NETLINK_SOCK_DIAG = getattr(socket, "NETLINK_SOCK_DIAG", 4)
@@ -59,6 +65,41 @@ def fmt_dur(ms):
     if ms is None:
         return "--"
     return f"{ms:.0f}ms" if ms < 1000.0 else f"{ms / 1000.0:.2f}s"
+
+
+@contextmanager
+def owned_directory(path, *, dir_fd=None, private=True):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"unsafe meter directory {path}")
+        if private:
+            os.fchmod(fd, 0o700)
+        elif st.st_mode & 0o022:
+            raise PermissionError(f"unsafe meter runtime parent {path}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def meter_directory():
+    os.makedirs(METER_DIR, mode=0o700, exist_ok=True)
+    return owned_directory(os.path.dirname(DB_PATH))
+
+
+def write_hud_cache(path, line):
+    fd, staging_path = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(line)
+        os.replace(staging_path, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(staging_path)
+        raise
 
 
 def clip_ansi(text, max_cols):
@@ -284,8 +325,8 @@ class MeterDaemon:
         threading.Thread(target=self._sampler_loop, daemon=True).start()
 
     def _connect_db(self):
-        os.makedirs(METER_DIR, exist_ok=True)
-        conn = sqlite3.connect(DB_PATH, timeout=5.0)
+        with meter_directory():
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
         conn.execute("PRAGMA journal_mode=TRUNCATE;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -512,10 +553,7 @@ class MeterDaemon:
             with self.lock:
                 line = self._render_statusline(req.get("payload") or {}, now)
             try:
-                tmp = f"{self.hud_cache_path}.tmp"
-                with open(tmp, "w") as f:
-                    f.write(line)
-                os.replace(tmp, self.hud_cache_path)
+                write_hud_cache(self.hud_cache_path, line)
             except OSError:
                 pass
             return {"line": line}
@@ -694,48 +732,113 @@ def handle_client(conn, daemon):
         conn.close()
 
 
-def serve_unix_socket(sock_path, daemon):
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
-    srv.listen(32)
-    while True:
+def serve_unix_socket(srv, daemon, stop_event):
+    while not stop_event.is_set():
         try:
             conn, _ = srv.accept()
+        except socket.timeout:
+            continue
         except OSError:
-            break
+            if stop_event.is_set():
+                return
+            raise
         threading.Thread(target=handle_client, args=(conn, daemon), daemon=True).start()
+
+
+@contextmanager
+def meter_session(runtime_root, parent_fd):
+    root_name = os.path.basename(runtime_root)
+    with suppress(FileExistsError):
+        os.mkdir(root_name, 0o700, dir_fd=parent_fd)
+    with ExitStack() as stack:
+        root_fd = stack.enter_context(owned_directory(root_name, dir_fd=parent_fd))
+        # Defer signals between mkdir() and registration of the session cleanup.
+        previous_mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+        )
+        try:
+            session_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix=f"agy-meter-{os.getpid()}-", dir=runtime_root
+                )
+            )
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        session_fd = stack.enter_context(
+            owned_directory(os.path.basename(session_dir), dir_fd=root_fd)
+        )
+        sock_path = os.path.join(session_dir, "meter.sock")
+        if len(os.fsencode(sock_path)) > MAX_SOCKET_PATH_BYTES:
+            raise OSError(
+                f"meter socket path exceeds {MAX_SOCKET_PATH_BYTES} bytes under {runtime_root}. "
+                "Set XDG_RUNTIME_DIR or AGY_METER_DIR to a shorter path."
+            )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(sock_path)
+            os.chmod("meter.sock", 0o600, dir_fd=session_fd)
+            srv.listen(32)
+            # Closing a listener in another thread can leave accept() blocked.
+            srv.settimeout(0.25)
+            yield srv, sock_path, os.path.join(session_dir, "hud.txt")
+
+
+def open_meter_session(stack):
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(xdg):
+        runtime_root = os.path.join(xdg, "agy-meter")
+        parent = os.path.dirname(runtime_root)
+        try:
+            with owned_directory(parent, private=False) as parent_fd:
+                return stack.enter_context(meter_session(runtime_root, parent_fd))
+        except OSError:
+            pass
+    with meter_directory() as parent_fd:
+        runtime_root = os.path.join(os.path.abspath(METER_DIR), "run")
+        return stack.enter_context(meter_session(runtime_root, parent_fd))
 
 
 def main():
     real_agy = find_real_agy()
-    pid = os.getpid()
-    sock_path = f"/tmp/agy_meter_{pid}.sock"
-    hud_cache_path = f"/tmp/agy_hud_{pid}.txt"
+    proc = None
 
-    daemon = MeterDaemon(hud_cache_path)
-    threading.Thread(
-        target=serve_unix_socket, args=(sock_path, daemon), daemon=True
-    ).start()
+    def forward_signal(signum, _frame):
+        if proc is None or proc.poll() is not None:
+            raise SystemExit(128 + signum)
+        with suppress(ProcessLookupError):
+            proc.send_signal(signum)
 
-    env = os.environ.copy()
-    env["AGY_METER_SOCK"] = sock_path
-    env["AGY_HUD_CACHE"] = hud_cache_path
-
-    rc = 1
-    try:
-        proc = subprocess.Popen([real_agy] + sys.argv[1:], env=env)
-        with daemon.lock:
-            daemon.agy_pid = proc.pid
-        rc = proc.wait()
-        daemon.shutdown(timeout=1.0)
-    finally:
-        for p in (sock_path, hud_cache_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-    sys.exit(rc)
+    with ExitStack() as stack:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            stack.callback(signal.signal, sig, signal.getsignal(sig))
+            signal.signal(sig, forward_signal)
+        stack.callback(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        srv, sock_path, hud_cache_path = open_meter_session(stack)
+        daemon = MeterDaemon(hud_cache_path)
+        stack.callback(daemon.shutdown)
+        stop_event = threading.Event()
+        server_thread = threading.Thread(
+            target=serve_unix_socket, args=(srv, daemon, stop_event), daemon=True
+        )
+        try:
+            server_thread.start()
+            env = os.environ.copy()
+            env["AGY_METER_SOCK"] = sock_path
+            env["AGY_HUD_CACHE"] = hud_cache_path
+            proc = subprocess.Popen([real_agy] + sys.argv[1:], env=env)
+            # The foreground child receives terminal SIGINT directly.
+            signal.signal(signal.SIGINT, lambda *_: None)
+            with daemon.lock:
+                daemon.agy_pid = proc.pid
+            rc = proc.wait()
+            return 128 - rc if rc < 0 else rc
+        finally:
+            stop_event.set()
+            with suppress(OSError):
+                srv.shutdown(socket.SHUT_RDWR)
+            srv.close()
+            if server_thread.ident is not None:
+                server_thread.join(timeout=1.0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -30,7 +30,9 @@ When Netlink socket byte counters are masked by a sandbox kernel (such as gVisor
 
 ## 3. Component coordination and invocation timeline
 
-Four roles coordinate over a per-process Unix domain socket (`/tmp/agy_meter_<pid>.sock`). Outside active model invocations, the sampling thread blocks on a `threading.Event` and consumes `0%` CPU:
+`agy-mon` creates a private runtime root at `$XDG_RUNTIME_DIR/agy-meter` when the parent is absolute, owned by the current user, and writable only by that user. If the root is unavailable or the socket path exceeds 100 bytes, the wrapper uses `$AGY_METER_DIR/run`. The meter directory defaults to `~/.gemini/antigravity-cli/meter`. The wrapper checks ownership through open directory descriptors and sets the meter directory, runtime root, and per-process `agy-meter-<pid>-*/` session directory to mode `0700`, including existing meter installations.
+
+The wrapper listens on `meter.sock` before it launches `agy`. Hooks connect through `AGY_METER_SOCK`, and the status line reads `AGY_HUD_CACHE` when it needs the cached display. Each status-line RPC atomically replaces `hud.txt`. Both files have mode `0600` and live in the session directory. The interactive child handles terminal Ctrl-C directly. The wrapper forwards `SIGTERM` and `SIGHUP` to a running child and waits for it to exit before removing the session directory. When a signal terminates the child, the wrapper exits with `128` plus the signal number. Between model invocations, the sampling thread sleeps on a `threading.Event`.
 
 ```text
 [agy-mon wrapper] ──spawns──▶ [native agy binary] (direct TTY passthrough)

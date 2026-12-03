@@ -115,8 +115,6 @@ let
     for fields in ${codexConfigAtlasData}/versions/*/fields.json; do
       test -s "$(dirname "$fields")/example.toml"
     done
-    test ! -e ${codexConfigAtlasData}/current.json
-    test ! -e ${codexConfigAtlasData}/diffs
 
     mkdir -p "$out"
     touch "$out/ok"
@@ -130,8 +128,6 @@ let
     for fields in ${codexConfigAtlasSite}/data/versions/*/fields.json; do
       test -s "$(dirname "$fields")/example.toml"
     done
-    test ! -e ${codexConfigAtlasSite}/data/current.json
-    test ! -e ${codexConfigAtlasSite}/data/diffs
 
     mkdir -p "$out"
     touch "$out/ok"

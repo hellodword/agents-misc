@@ -4,12 +4,12 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import tomlkit
-import tomllib
 from codex_config_atlas.atomic_output import build_directory_atomically
 from codex_config_atlas.build_data import build_data
 from codex_config_atlas.build_site import build_site
@@ -178,9 +178,9 @@ class HistoricalGenerationTests(unittest.TestCase):
             ]
             self.assertEqual(leftovers, [])
 
-    def test_atomic_exchange_failure_preserves_previous_output(self) -> None:
+    def test_failed_exchange_preserves_target_and_removes_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
+            root = Path(temporary_directory).resolve()
             output = root / "output"
             output.mkdir()
             (output / "value").write_text("before")
@@ -198,11 +198,16 @@ class HistoricalGenerationTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(
                     RuntimeError, "atomic directory exchange failed"
-                ),
+                ) as error,
             ):
                 build_directory_atomically(output, populate)
 
+            self.assertIn(
+                f"existing target directory {output} was preserved unchanged",
+                str(error.exception),
+            )
             self.assertEqual(tree_digest(output), original)
+            self.assertEqual(list(root.iterdir()), [output])
 
     def test_old_output_cleanup_failure_keeps_committed_new_tree(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

@@ -31,8 +31,8 @@ def replace_directory(candidate: Path, target: Path) -> Path | None:
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip() or "no diagnostic"
         raise RuntimeError(
-            f"atomic directory exchange failed for {candidate} and {target}: "
-            f"{detail}; both directories were preserved"
+            f"atomic directory exchange failed for {candidate} ({detail}). "
+            f"The existing target directory {target} was preserved unchanged."
         )
     try:
         shutil.rmtree(candidate)
