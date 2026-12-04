@@ -284,7 +284,7 @@ func (c *exportCache) export(ctx context.Context, o Options, meta Metadata, log 
 	}
 	destination := url.URL{Scheme: "file", Path: filepath.Join(c.root.Path, "files")}
 	q := destination.Query()
-	q.Set("compression", "xz")
+	q.Set("compression", "zstd")
 	if o.SigningKey != "" {
 		q.Set("secret-key", o.SigningKey)
 	}

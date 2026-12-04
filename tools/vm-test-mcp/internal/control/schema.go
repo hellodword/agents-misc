@@ -185,6 +185,7 @@ func constrainSchema(t reflect.Type, schema schemaMap) {
 		field("template", schemaMap{"pattern": wire.NamePattern.String(), "description": "Template alias from template_list."})
 		field("cpus", schemaMap{"minimum": 0, "description": "0/omission uses template default; maximum from template_list."})
 		field("memory_mib", schemaMap{"minimum": 0, "description": "0/omission uses template default; effective value >=128 and <= template maximum."})
+		field("gui", schemaMap{"description": "VirtualBox host window frontend (default false runs headless); guest desktop sessions, command_start(context=\"desktop\"), and node_screenshot work with gui: false."})
 		field("media", schemaMap{"description": "Requested media capabilities (default disabled); set media.camera to an allowed alias from template_list to attach a camera."})
 	}
 }
