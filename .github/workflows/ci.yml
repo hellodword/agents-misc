@@ -1,8 +1,15 @@
-name: CI
+name: Deploy Codex Config Atlas
 
 on:
   push:
     branches: [master]
+    paths:
+      - .github/workflows/ci.yml
+      - flake.nix
+      - flake.lock
+      - nix/codex-config-atlas.nix
+      - nix/packages.nix
+      - tools/codex-config-atlas/**
   workflow_dispatch:
 
 permissions:
@@ -14,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build and check Atlas
+    name: Build Atlas site
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -28,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint workflow, check Atlas, and export site
+      - name: Build and export Atlas site
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -69,15 +76,7 @@ jobs:
           nix eval --no-update-lock-file --impure --raw --expr \
             '((builtins.getFlake "git+file:///workspace").inputs.core.lib.cache.mkCacheConfig { }).public.text' \
             >> /tmp/nix.conf
-          nix develop --no-update-lock-file .#dev --command actionlint .github/workflows/ci.yml
-          nix build --no-link --no-update-lock-file --print-build-logs \
-            .#checks.x86_64-linux.formatting \
-            .#checks.x86_64-linux.codex-config-atlas-registry \
-            .#checks.x86_64-linux.codex-config-atlas-data \
-            .#checks.x86_64-linux.codex-config-atlas-site \
-            .#checks.x86_64-linux.codex-config-atlas-tests \
-            .#codex-config-atlas-site
-          site="$(nix build --no-link --no-update-lock-file --print-out-paths .#codex-config-atlas-site)"
+          site="$(nix build --no-link --no-update-lock-file --print-build-logs --print-out-paths .#codex-config-atlas-site)"
           cp -RL "$site/." /site/
           chown -R "$HOST_UID:$HOST_GID" /site
           BASH

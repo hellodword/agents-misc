@@ -2,6 +2,11 @@
 {
   projectRootFile = "flake.nix";
 
+  settings.global.excludes = [
+    "vendor/**"
+    "**/vendor/**"
+  ];
+
   programs.nixfmt.enable = true;
   programs.gofmt.enable = true;
 

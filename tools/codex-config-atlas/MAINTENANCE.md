@@ -29,7 +29,7 @@ nix run .#codex-config-atlas -- sync-releases --repo . --intent-to-add
 bash tools/codex-config-atlas/scripts/verify.sh
 ```
 
-- 该脚本会自动检查工作区卫生与 `git add -N` 状态，并一次性跑通与 CI 完全一致的 5 项 Nix 检查（`formatting`、`registry`、`data`、`site`、`tests`）。
+- 该脚本会自动检查工作区卫生与 `git add -N` 状态，并一次性跑通全部 5 项本地门禁检查（`formatting`、`registry`、`data`、`site`、`tests`）。
 - 全量历史版本两两对比通常耗时 **2～4 分钟**（调用工具执行命令时请将单次命令超时设为至少 `300s`），请耐心等待其正常退出并打印 `=== Atlas Verification Summary ===`，不要中途强杀。
 
 ---

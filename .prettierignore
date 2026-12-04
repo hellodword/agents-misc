@@ -1,2 +1,5 @@
 # These files are checked against upstream byte hashes in metadata.json.
 **/rust-v*/config.schema.json
+
+# Upstream vendored code is preserved verbatim.
+**/vendor/**

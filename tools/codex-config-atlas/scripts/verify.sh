@@ -55,7 +55,7 @@ if [[ -n "$code_changes" ]]; then
   printf 'note: code/test files outside schemas/ are modified in this worktree:\n%s\n' "$code_changes" >&2
 fi
 
-printf '==> Running CI-equivalent Nix checks on %s (pairwise historical diff check takes ~2-4 min)...\n' "$system" >&2
+printf '==> Running Atlas acceptance checks on %s (pairwise historical diff check takes ~2-4 min)...\n' "$system" >&2
 nix build --no-link --no-update-lock-file --print-build-logs \
   ".#checks.${system}.formatting" \
   ".#checks.${system}.codex-config-atlas-registry" \

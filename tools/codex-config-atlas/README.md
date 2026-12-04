@@ -168,7 +168,7 @@ rewrite older registered schemas.
 
 ## Site, build, and validation
 
-Run the full CI-equivalent acceptance gate (formatting plus all four Atlas Nix checks for the current platform):
+Run the full local acceptance gate (formatting plus all four Atlas Nix checks for the current platform):
 
 ```bash
 bash tools/codex-config-atlas/scripts/verify.sh
@@ -183,7 +183,7 @@ nix build --no-link .#codex-config-atlas-data
 nix build --no-link .#codex-config-atlas-site
 ```
 
-The [CI workflow](../../.github/workflows/ci.yml) publishes `.#codex-config-atlas-site` after formatting and Atlas checks pass. For local
+The [Atlas Pages workflow](../../.github/workflows/ci.yml) builds and publishes `.#codex-config-atlas-site` when Atlas inputs change on `master`. For local
 inspection, each selected comparison also writes a copyable `新增` / `移除` /
 `变更` diff to the browser developer console. For local validation, use the
 documented CLI commands above followed by:
