@@ -9,12 +9,14 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       treefmt-nix,
       ...
-    }:
+    }@inputs:
     let
       inherit (nixpkgs) lib;
+      ci = import ./nix/ci.nix { inherit self inputs; };
 
       supportedSystems = [
         "aarch64-darwin"
@@ -54,6 +56,8 @@
           throw "vm-test-mcp is only supported on x86_64-linux (requested ${system})";
     in
     {
+      lib = builtins.seq ci.schemaVersion { inherit ci; };
+
       packages = import ./nix/packages.nix {
         inherit
           lib

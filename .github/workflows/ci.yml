@@ -1,94 +1,35 @@
-name: Deploy Codex Config Atlas
+name: Verify and deploy Codex Config Atlas
 
 on:
   push:
     branches: [master]
-    paths:
-      - .github/workflows/ci.yml
-      - flake.nix
-      - flake.lock
-      - nix/codex-config-atlas.nix
-      - nix/packages.nix
-      - tools/codex-config-atlas/**
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: agents-misc-codex-config-atlas-pages
-  cancel-in-progress: true
+  group: agents-misc-pipeline
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Atlas site
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      NIX_IMAGE: docker.io/nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Build and export Atlas site
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          site_dir="$RUNNER_TEMP/atlas-site"
-          rm -rf -- "$site_dir"
-          mkdir -p "$site_dir"
-          host_uid="$(id -u)"
-          host_gid="$(id -g)"
-          nix_config="$(printf 'experimental-features = nix-command flakes\naccess-tokens = github.com=%s\n' "$GITHUB_TOKEN")"
-
-          NIX_CONFIG="$nix_config" \
-          HOST_UID="$host_uid" \
-          HOST_GID="$host_gid" \
-            docker run --rm -i \
-              --ulimit nofile=65536:1048576 \
-              --workdir /workspace \
-              --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace,readonly" \
-              --mount "type=bind,source=$site_dir,target=/site" \
-              --env NIX_CONFIG \
-              --env NIX_USER_CONF_FILES=/tmp/nix.conf \
-              --env HOST_UID \
-              --env HOST_GID \
-              "$NIX_IMAGE" \
-              bash -euo pipefail <<'BASH'
-          export PYTHONNOUSERSITE=1
-          git config --global --add safe.directory /workspace
-          cat > /tmp/nix.conf <<'CONFIG'
-          experimental-features = nix-command flakes
-          sandbox = false
-          accept-flake-config = false
-          cores = 0
-          fallback = true
-          max-substitution-jobs = 4
-          http-connections = 8
-          require-sigs = true
-          CONFIG
-          nix eval --no-update-lock-file --impure --raw --expr \
-            '((builtins.getFlake "git+file:///workspace").inputs.core.lib.cache.mkCacheConfig { }).public.text' \
-            >> /tmp/nix.conf
-          site="$(nix build --no-link --no-update-lock-file --print-build-logs --print-out-paths .#codex-config-atlas-site)"
-          cp -RL "$site/." /site/
-          chown -R "$HOST_UID:$HOST_GID" /site
-          BASH
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: ${{ runner.temp }}/atlas-site
+  verify:
+    permissions:
+      contents: read
+      packages: write
+    # Referencing the core repository's protected default-branch reusable workflow is explicitly
+    # authorized by the repository owner; container build and CI tools (nix-ci and oranc) are
+    # resolved strictly from this repository's locked flake.lock.
+    uses: hellodword/nixos-config/.github/workflows/reusable-verify.yml@master
+    with:
+      export-job: atlas-site
+      export-artifact-name: atlas-site
+      artifact-prefix: diagnostics-agents-misc
 
   deploy:
     name: Deploy Atlas
-    needs: build
+    needs: [verify]
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -97,8 +38,21 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
-      - uses: actions/configure-pages@v6
-      - id: deployment
+      - name: Download Atlas site artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: atlas-site
+          path: ${{ runner.temp }}/atlas-site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/atlas-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v5

@@ -1,0 +1,61 @@
+name: Update flake inputs
+
+on:
+  schedule:
+    - cron: "47 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agents-misc-pipeline
+  cancel-in-progress: false
+
+jobs:
+  base:
+    if: github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    # Referencing the core repository's protected default-branch reusable workflow is explicitly
+    # authorized by the repository owner; container build and CI tools (nix-ci and oranc) are
+    # resolved strictly from this repository's locked flake.lock.
+    uses: hellodword/nixos-config/.github/workflows/reusable-update.yml@master
+    with:
+      lane: base
+      export-job: atlas-site
+      export-artifact-name: atlas-site
+      artifact-prefix: diagnostics-update-agents-misc
+
+  deploy:
+    name: Deploy Atlas
+    needs: [base]
+    if: needs.base.outputs.merged == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download Atlas site artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: atlas-site
+          path: ${{ runner.temp }}/atlas-site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/atlas-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
