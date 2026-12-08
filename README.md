@@ -70,7 +70,7 @@ The [long-task plan](.agents/skills/long-task-plan/SKILL.md) keeps completion ev
   ```sh
   nix develop .#dev --command actionlint .github/workflows/*.yml
   ```
-- Flake inputs follow upstream `nixos-config/infra` (`core`) and export `outputs.lib.ci`. The [verification workflow](.github/workflows/ci.yml) and [input update workflow](.github/workflows/update.yml) invoke the shared `core` reusable workflows—verifying repository checks on `master` pushes, manual dispatches, and scheduled `core` updates, then exporting `.#codex-config-atlas-site` to GitHub Pages.
+- Flake inputs follow upstream `nixos-config/infra` (`core`) and export `outputs.lib.ci`. The [verification workflow](.github/workflows/ci.yml) and [input update workflow](.github/workflows/update.yml) invoke the shared `core` reusable workflows—verifying repository checks on `master` pushes, manual dispatches, and scheduled `core` updates, and deploying `.#codex-config-atlas-site` to GitHub Pages on Atlas input changes, manual `master` dispatches, and merged input updates.
 - Format changed files with `nix fmt`. For Nix output or check wiring changes, run `nix flake check --no-build --no-write-lock-file` and build the affected checks.
 - Review the final diff and `git status --short --ignored`. Preserve and disclose relevant pre-existing ignored work, and follow the [temporary workspace and retention policy](AGENTS.md#temporary-workspace-and-retention).
 

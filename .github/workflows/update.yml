@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: agents-misc-pipeline
+  group: agents-misc-release
   cancel-in-progress: false
 
 jobs:
