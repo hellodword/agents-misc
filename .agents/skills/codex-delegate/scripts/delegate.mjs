@@ -1,584 +1,301 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-
+import { parseStructuredOutput } from "../vendor/codex-companion/scripts/lib/codex.mjs";
+import { resolveReviewTarget } from "../vendor/codex-companion/scripts/lib/git.mjs";
 import {
-  buildPersistentTaskThreadName,
-  DEFAULT_CONTINUE_PROMPT,
-  getCodexAvailability,
-  runAppServerTurn,
-} from "../vendor/codex-companion/scripts/lib/codex.mjs";
-import {
-  readStoredJob,
-  sortJobsNewestFirst,
-} from "../vendor/codex-companion/scripts/lib/job-control.mjs";
-import { renderTaskResult } from "../vendor/codex-companion/scripts/lib/render.mjs";
-import {
-  generateJobId,
-  listJobs,
-  upsertJob,
-  writeJobFile,
-} from "../vendor/codex-companion/scripts/lib/state.mjs";
-import {
-  appendLogLine,
-  createJobLogFile,
-  createJobProgressUpdater,
-  createJobRecord,
-  createProgressReporter,
-  runTrackedJob,
-} from "../vendor/codex-companion/scripts/lib/tracked-jobs.mjs";
+  renderNativeReviewResult,
+  renderReviewResult,
+  renderTaskResult,
+} from "../vendor/codex-companion/scripts/lib/render.mjs";
 import { resolveWorkspaceRoot } from "../vendor/codex-companion/scripts/lib/workspace.mjs";
+import { listJobs, observe, workspaceState } from "./jobs.mjs";
+import { setup } from "./runtime.mjs";
 
-const SELF_PATH = fileURLToPath(import.meta.url);
-const DEFAULT_COMPANION = fileURLToPath(
-  new URL(
-    "../vendor/codex-companion/scripts/codex-companion.mjs",
-    import.meta.url,
-  ),
-);
-const COMPANION = process.env.CODEX_COMPANION_PATH || DEFAULT_COMPANION;
-const STATE_ROOT =
-  process.env.CLAUDE_PLUGIN_DATA ||
-  process.env.CODEX_DELEGATE_STATE_DIR ||
-  join(
-    process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
-    "codex-delegate",
-  );
+const launcher = process.ppid;
+const usage = `Usage: node delegate.mjs <command> [--cwd <dir>] [--json]
+  setup
+  task [--write] [--resume-thread <id>] [--model <id>] [--effort <level>] [--service-tier <tier>] [--background]
+  review [--scope auto|working-tree|branch] [--base <ref>] [--model <id>] [--background|--wait]
+  adversarial-review [review options]
+  status [--all] | status <job-id> [--wait]
+  result <job-id>
+  cancel <job-id>
+Supply task instructions and optional adversarial-review focus via stdin.`;
 
-process.env.CLAUDE_PLUGIN_DATA = STATE_ROOT;
-process.env.DO_NOT_TRACK = "1";
-
-const PUBLIC_SUBCOMMANDS = new Set([
-  "setup",
-  "task",
-  "review",
-  "adversarial-review",
-  "status",
-  "result",
-  "cancel",
-]);
-
-const VALID_EFFORTS = new Set([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-]);
-const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
-
-const READ_ONLY_PREFIX = [
-  "<read_only_contract>",
-  "Inspect code and run non-mutating diagnostic or verification commands only.",
-  "Do not create, edit, stage, commit, or delete any repository files.",
-  "</read_only_contract>",
-].join("\n");
-
-function printUsage(stream = process.stdout) {
-  stream.write(
-    [
-      "Usage:",
-      "  node delegate.mjs setup [--cwd <dir>] [--json]",
-      "  node delegate.mjs task [--cwd <dir>] [--write] [--resume-thread <thread-id>] [--background] [--model <id|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [--json] [<<'EOF']",
-      "  node delegate.mjs review [--cwd <dir>] [--scope <auto|working-tree|branch>] [--base <ref>] [--background|--wait] [--model <id>] [--json]",
-      "  node delegate.mjs adversarial-review [--cwd <dir>] [--scope <auto|working-tree|branch>] [--base <ref>] [--background|--wait] [--model <id>] [--json] [<<'EOF']",
-      "  node delegate.mjs status [job-id] [--cwd <dir>] [--all] [--wait] [--json]",
-      "  node delegate.mjs result <job-id> [--cwd <dir>] [--json]",
-      "  node delegate.mjs cancel <job-id> [--cwd <dir>] [--json]",
-      "",
-    ].join("\n"),
-  );
-}
-
-function fail(message, code = 1) {
-  process.stderr.write(`${message}\n`);
-  process.exit(code);
-}
-
-async function readPipedStdin() {
-  if (process.stdin.isTTY) {
-    return "";
-  }
-  const chunks = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-  }
-  return Buffer.concat(chunks).toString("utf8").trim();
-}
-
-function normalizeModel(model) {
-  if (model == null) return null;
-  const trimmed = String(model).trim();
-  if (!trimmed) return null;
-  return MODEL_ALIASES.get(trimmed.toLowerCase()) ?? trimmed;
-}
-
-function normalizeEffort(effort) {
-  if (effort == null) return null;
-  const trimmed = String(effort).trim().toLowerCase();
-  if (!trimmed) return null;
-  if (!VALID_EFFORTS.has(trimmed)) {
-    fail(
-      `Unsupported --effort "${effort}". Expected one of: none, minimal, low, medium, high, xhigh.`,
-    );
-  }
-  return trimmed;
-}
-
-function shorten(text, maxLength = 72) {
-  const compact = String(text ?? "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (compact.length <= maxLength) return compact;
-  return `${compact.slice(0, maxLength - 1).trimEnd()}…`;
-}
-
-function firstMeaningfulLine(text, fallback = "") {
-  const line = String(text ?? "")
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .find(Boolean);
-  return line ? shorten(line, 96) : fallback;
-}
-
-function ensureCodexReady(cwd) {
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
-    fail(availability.detail || "Codex CLI is not available in PATH.");
-  }
-}
-
-function validateResumeThread(
-  workspaceRoot,
-  threadId,
-  isWrite,
-  excludeJobId = null,
-) {
-  const matching = sortJobsNewestFirst(listJobs(workspaceRoot)).filter(
-    (job) =>
-      job.jobClass === "task" &&
-      job.threadId === threadId &&
-      job.id !== excludeJobId,
-  );
-  const active = matching.find(
-    (job) => job.status === "queued" || job.status === "running",
-  );
-  if (active) {
-    fail(
-      `Thread ${threadId} already has an active job (${active.id}). Check \`status ${active.id}\` first.`,
-    );
-  }
-  const latest = matching[0];
-  if (latest && Boolean(latest.write) !== isWrite) {
-    const recordedMode = latest.write ? "write-enabled (--write)" : "read-only";
-    const requestedMode = isWrite ? "write-enabled (--write)" : "read-only";
-    fail(
-      `Mode mismatch for thread ${threadId}: thread was created as ${recordedMode}, requested ${requestedMode}. Start a fresh task thread instead.`,
-    );
-  }
-}
-
-function formatTaskOutput(renderedBody, threadId) {
-  const base = renderedBody.endsWith("\n") ? renderedBody : `${renderedBody}\n`;
-  if (!threadId) return base;
-  return `${base}\nCodex thread ID: ${threadId}\n`;
-}
-
-async function executeTaskRequest(request, onProgress) {
-  const workspaceRoot = resolveWorkspaceRoot(request.cwd);
-  ensureCodexReady(request.cwd);
-
-  const resumeThreadId = request.resumeThreadId || null;
-  if (resumeThreadId) {
-    validateResumeThread(
-      workspaceRoot,
-      resumeThreadId,
-      Boolean(request.write),
-      request.jobId,
-    );
-  }
-
-  const title = resumeThreadId ? "Codex Resume" : "Codex Task";
-  const result = await runAppServerTurn(workspaceRoot, {
-    resumeThreadId,
-    prompt: request.prompt,
-    defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
-    model: request.model,
-    effort: request.effort,
-    sandbox: "danger-full-access",
-    onProgress,
-    persistThread: true,
-    threadName: resumeThreadId
-      ? null
-      : buildPersistentTaskThreadName(
-          request.prompt || DEFAULT_CONTINUE_PROMPT,
-        ),
-  });
-
-  const rawOutput =
-    typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.stderr ?? "";
-  const rendered = renderTaskResult(
-    {
-      rawOutput,
-      failureMessage,
-      reasoningSummary: result.reasoningSummary,
+function parse(kind, args) {
+  const flag = { type: "boolean" };
+  const value = { type: "string" };
+  const start = { model: { ...value, short: "m" }, background: flag };
+  const review = { ...start, wait: flag, scope: value, base: value };
+  const commands = {
+    setup: {},
+    task: {
+      ...start,
+      write: flag,
+      "resume-thread": value,
+      effort: value,
+      "service-tier": value,
     },
-    {
-      title,
-      jobId: request.jobId ?? null,
-      write: Boolean(request.write),
-    },
-  );
-  const payload = {
-    status: result.status,
-    jobId: request.jobId ?? null,
-    threadId: result.threadId,
-    rawOutput,
-    touchedFiles: result.touchedFiles,
-    reasoningSummary: result.reasoningSummary,
-    ...(failureMessage && result.status !== 0 ? { error: failureMessage } : {}),
+    review,
+    "adversarial-review": review,
+    status: { all: flag, wait: flag },
+    result: {},
+    cancel: {},
   };
-
-  return {
-    exitStatus: result.status,
-    threadId: result.threadId,
-    turnId: result.turnId,
-    payload,
-    rendered,
-    summary: firstMeaningfulLine(
-      rawOutput,
-      firstMeaningfulLine(failureMessage, `${title} finished.`),
-    ),
-    jobTitle: title,
-    jobClass: "task",
-    write: Boolean(request.write),
-  };
+  if (!Object.hasOwn(commands, kind)) throw new Error(usage);
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: ["status", "result", "cancel"].includes(kind),
+    options: { cwd: { ...value, short: "C" }, json: flag, ...commands[kind] },
+  });
+  for (const [key, option] of Object.entries(values)) {
+    if (typeof option === "string" && !option.trim())
+      throw new Error(`--${key} needs a value.`);
+  }
+  if (values.background && values.wait)
+    throw new Error("Choose --background or --wait.");
+  if (
+    positionals.length > 1 ||
+    (kind === "status" && values.all && positionals.length)
+  )
+    throw new Error(usage);
+  if (
+    ["result", "cancel"].includes(kind) ||
+    (kind === "status" && values.wait)
+  ) {
+    if (!positionals.length) throw new Error(`${kind} requires a job ID.`);
+  }
+  return { ...values, id: positionals[0] };
 }
 
-async function handleTaskCommand(argv) {
-  let parsed;
-  try {
-    parsed = parseArgs({
-      args: argv,
-      strict: true,
-      allowPositionals: false,
-      options: {
-        cwd: { type: "string", short: "C" },
-        write: { type: "boolean", default: false },
-        "resume-thread": { type: "string" },
-        background: { type: "boolean", default: false },
-        model: { type: "string", short: "m" },
-        effort: { type: "string" },
-        json: { type: "boolean", default: false },
-      },
-    });
-  } catch (err) {
-    fail(
-      `${err.message}\nFeed task prompts via stdin (<<'EOF') rather than positional arguments.`,
+async function readInput() {
+  if (process.stdin.isTTY) return "";
+  process.stdin.setEncoding("utf8");
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  return input.trim();
+}
+
+async function launch(request, json) {
+  const { background, jobId } = request;
+  // PID 1 may already have adopted an orphan before this module loaded.
+  if (!background && (launcher <= 1 || launcher !== process.ppid)) {
+    throw new Error(
+      "Foreground task has no observable launcher. Start it from a waiting process or explicitly choose --background.",
     );
   }
-
-  const values = parsed.values;
-  const targetCwd = values.cwd
-    ? resolve(process.cwd(), values.cwd)
-    : process.cwd();
-  const workspaceRoot = resolveWorkspaceRoot(targetCwd);
-  const isWrite = Boolean(values.write);
-  const resumeThreadId =
-    values["resume-thread"] !== undefined
-      ? values["resume-thread"].trim()
-      : null;
-  if (values["resume-thread"] !== undefined && !resumeThreadId) {
-    fail("--resume-thread requires a non-empty thread ID.");
-  }
-
-  const model = normalizeModel(values.model);
-  const effort = normalizeEffort(values.effort);
-  const stdinText = await readPipedStdin();
-
-  if (!resumeThreadId && stdinText.length === 0) {
-    fail("Task prompt is required on stdin (<<'EOF').");
-  }
-
-  if (resumeThreadId) {
-    validateResumeThread(workspaceRoot, resumeThreadId, isWrite);
-  }
-
-  const effectivePrompt =
-    stdinText.length > 0 &&
-    !isWrite &&
-    !stdinText.includes("<read_only_contract>")
-      ? `${READ_ONLY_PREFIX}\n\n${stdinText}`
-      : stdinText;
-
-  const title = resumeThreadId ? "Codex Resume" : "Codex Task";
-  const summarySource =
-    stdinText || (resumeThreadId ? `Resume ${resumeThreadId}` : "Task");
-  const job = createJobRecord({
-    id: generateJobId("task"),
-    kind: "task",
-    kindLabel: "rescue",
-    title,
-    workspaceRoot,
-    jobClass: "task",
-    summary: shorten(summarySource),
-    write: isWrite,
-    ...(resumeThreadId ? { threadId: resumeThreadId } : {}),
+  const worker = fork(new URL("./worker.mjs", import.meta.url), [], {
+    detached: true,
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-
-  const request = {
-    cwd: targetCwd,
-    model,
-    effort,
-    prompt: effectivePrompt,
-    write: isWrite,
-    resumeThreadId,
-    jobId: job.id,
-  };
-
-  if (values.background) {
-    ensureCodexReady(targetCwd);
-    const logFile = createJobLogFile(workspaceRoot, job.id, job.title);
-    appendLogLine(logFile, "Queued for background execution.");
-
-    const worker = spawn(
-      process.execPath,
-      [SELF_PATH, "task-worker", "--cwd", targetCwd, "--job-id", job.id],
-      {
-        cwd: targetCwd,
-        env: process.env,
-        detached: true,
-        stdio: "ignore",
-      },
-    );
-    worker.unref();
-
-    const queuedRecord = {
-      ...job,
-      status: "queued",
-      phase: "queued",
-      pid: worker.pid ?? null,
-      logFile,
-      request,
-    };
-    writeJobFile(workspaceRoot, job.id, queuedRecord);
-    upsertJob(workspaceRoot, queuedRecord);
-
-    const payload = {
-      jobId: job.id,
-      status: "queued",
-      title: job.title,
-      summary: job.summary,
-      logFile,
-    };
-    if (values.json) {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      process.stdout.write(
-        `${payload.title} started in the background as ${payload.jobId}. Check \`status ${payload.jobId}\` for progress.\n`,
-      );
+  const accepted = Promise.withResolvers();
+  const exited = Promise.withResolvers();
+  worker.on("error", accepted.reject);
+  let fallback;
+  worker.on("message", (message) => {
+    if (message.outcome) {
+      fallback = message.outcome;
+      return;
     }
-    return;
-  }
-
-  const logFile = createJobLogFile(workspaceRoot, job.id, job.title);
-  const progress = createProgressReporter({
-    stderr: !values.json,
-    logFile,
-    onEvent: createJobProgressUpdater(workspaceRoot, job.id),
+    if (message.error) accepted.reject(new Error(message.error));
+    else accepted.resolve();
   });
-  let execution;
-  try {
-    execution = await runTrackedJob(
-      job,
-      () => executeTaskRequest(request, progress),
-      {
-        logFile,
-      },
-    );
-  } catch (err) {
-    const stored = readStoredJob(workspaceRoot, job.id);
-    const threadId = stored?.threadId ?? resumeThreadId ?? null;
-    const message = err instanceof Error ? err.message : String(err);
-    if (values.json) {
-      process.stdout.write(
-        `${JSON.stringify({ status: 1, jobId: job.id, threadId, error: message }, null, 2)}\n`,
-      );
-    } else {
-      process.stderr.write(`${message}\n`);
-      if (threadId) {
-        process.stdout.write(`Codex thread ID: ${threadId}\n`);
+  worker.once("close", () => {
+    accepted.reject(new Error("Worker exited before accepting the job."));
+    exited.resolve();
+  });
+
+  const send = (message) => {
+    if (worker.connected)
+      worker.send(message, (error) => {
+        if (error && message === request) {
+          accepted.reject(error);
+          if (worker.connected) worker.disconnect();
+        }
+      });
+  };
+  send(request);
+  let monitor;
+  if (!background) {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+      process.on(signal, () => send({ reason: signal }));
+    monitor = setInterval(() => {
+      if (process.ppid !== launcher) {
+        clearInterval(monitor);
+        send({ reason: "launcher exited" });
       }
-    }
-    process.exitCode = 1;
-    return;
+    }, 250);
   }
 
-  if (values.json) {
-    process.stdout.write(`${JSON.stringify(execution.payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      formatTaskOutput(execution.rendered, execution.threadId),
+  try {
+    await accepted.promise;
+    if (background) {
+      if (worker.connected) worker.disconnect();
+      worker.unref();
+      return { jobId, status: "running" };
+    }
+    if (!json) console.error(`Codex ${request.kind} job ${jobId}`);
+    await exited.promise;
+    return fallback ?? (await observe(workspaceState(request.cwd), jobId));
+  } finally {
+    clearInterval(monitor);
+  }
+}
+
+async function waitForJob(directory, jobId, cancel) {
+  const end = Date.now() + (cancel ? 25000 : 240000);
+  let job = await observe(directory, jobId, cancel);
+  while (job.status === "running") {
+    if (Date.now() >= end) return { ...job, waitTimedOut: true };
+    await delay(250);
+    job = await observe(directory, jobId);
+  }
+  return job;
+}
+
+function summary(job) {
+  const state = [job.jobId, job.kind, job.status, job.activity];
+  if (job.turnStatus)
+    state.push(`turn=${job.turnStatus}`, `cleanup=${job.cleanup.status}`);
+  if (job.threadId) state.push(`thread=${job.threadId}`);
+  if (job.waitTimedOut) state.push("observation timed out");
+  return state.filter(Boolean).join(" ");
+}
+
+function render(job) {
+  if (job.status === "running") return `${summary(job)}\n`;
+  const meta = { targetLabel: job.target?.label };
+  if (job.kind === "review") {
+    return renderNativeReviewResult(
+      {
+        status: job.status === "completed" ? 0 : 1,
+        stdout: job.rawOutput ?? "",
+        stderr: job.error ?? "",
+      },
+      { ...meta, reviewLabel: "Review" },
     );
   }
-  if (execution.exitStatus !== 0) {
-    process.exitCode = execution.exitStatus;
+  if (job.kind === "adversarial-review") {
+    return renderReviewResult(
+      parseStructuredOutput(job.rawOutput, { failureMessage: job.error }),
+      {
+        ...meta,
+        reviewLabel: "Adversarial Review",
+      },
+    );
   }
+  const body = renderTaskResult({
+    rawOutput: job.rawOutput,
+    failureMessage: job.error ?? summary(job),
+  });
+  return job.threadId ? `${body}\nCodex thread ID: ${job.threadId}\n` : body;
 }
 
-async function handleTaskWorkerCommand(argv) {
-  const { values } = parseArgs({
-    args: argv,
-    strict: true,
-    allowPositionals: false,
-    options: {
-      cwd: { type: "string", short: "C" },
-      "job-id": { type: "string" },
-    },
-  });
-  if (!values["job-id"]) {
-    fail("Missing required --job-id for task-worker.");
-  }
-  const targetCwd = values.cwd
-    ? resolve(process.cwd(), values.cwd)
-    : process.cwd();
-  const workspaceRoot = resolveWorkspaceRoot(targetCwd);
-  const storedJob = readStoredJob(workspaceRoot, values["job-id"]);
-  if (!storedJob || !storedJob.request) {
-    fail(`Stored job ${values["job-id"]} is missing its request payload.`);
-  }
-  const logFile =
-    storedJob.logFile ??
-    createJobLogFile(workspaceRoot, storedJob.id, storedJob.title);
-  const progress = createProgressReporter({
-    stderr: false,
-    logFile,
-    onEvent: createJobProgressUpdater(workspaceRoot, storedJob.id),
-  });
-  await runTrackedJob(
-    { ...storedJob, workspaceRoot, logFile },
-    () => executeTaskRequest(storedJob.request, progress),
-    { logFile },
+async function main(kind, options) {
+  const cwd = realpathSync(
+    resolveWorkspaceRoot(realpathSync(options.cwd ?? process.cwd())),
   );
-}
-
-function requirePositionalJobId(subcmd, args) {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--") {
-      if (args[i + 1]) return;
-      break;
-    }
-    if ((arg === "--cwd" || arg === "-C") && i + 1 < args.length) {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--cwd=")) {
-      continue;
-    }
-    if (!arg.startsWith("-")) {
+  const directory = workspaceState(cwd);
+  const {
+    id,
+    json,
+    model,
+    scope,
+    base,
+    effort,
+    background = false,
+    write = false,
+  } = options;
+  const print = (data, text) => console.log(json ? JSON.stringify(data) : text);
+  if (kind === "setup") {
+    const report = await setup(cwd);
+    print(report, `${report.cli}\n${report.auth}`);
+    if (!report.ready) process.exitCode = 1;
+    return;
+  }
+  if (kind === "status" && !id) {
+    const jobs = await listJobs(directory, options.all);
+    print(
+      jobs,
+      jobs.map(summary).join("\n") || "No matching jobs in this workspace.",
+    );
+    return;
+  }
+  let job;
+  if (id) {
+    job =
+      options.wait || kind === "cancel"
+        ? await waitForJob(directory, id, kind === "cancel")
+        : await observe(directory, id);
+  } else {
+    const prompt = await readInput();
+    const resumeThreadId = options["resume-thread"];
+    if (kind === "task" && !resumeThreadId && !prompt)
+      throw new Error("Supply task instructions on stdin.");
+    if (kind === "review" && prompt)
+      throw new Error("Use adversarial-review to supply focus text on stdin.");
+    const target =
+      kind === "task" ? undefined : resolveReviewTarget(cwd, { scope, base });
+    job = await launch(
+      {
+        cwd,
+        kind,
+        jobId: randomUUID(),
+        background,
+        prompt,
+        target,
+        model,
+        write,
+        resumeThreadId,
+        effort,
+        serviceTier: options["service-tier"],
+      },
+      json,
+    );
+    if (background) {
+      print(job, `Started ${kind} job ${job.jobId}.`);
       return;
     }
   }
-  fail(
-    `\`${subcmd}\` requires an explicit <job-id>. Run \`status\` to list known jobs.`,
-  );
-}
 
-const rawArgs = process.argv.slice(2);
-if (rawArgs.length === 0 || rawArgs[0] === "-h" || rawArgs[0] === "--help") {
-  printUsage(rawArgs.length === 0 ? process.stderr : process.stdout);
-  process.exit(rawArgs.length === 0 ? 1 : 0);
-}
-
-if (!existsSync(COMPANION)) {
-  fail(`Missing bundled codex-companion runtime at: ${COMPANION}`, 2);
-}
-
-mkdirSync(STATE_ROOT, { recursive: true, mode: 0o700 });
-
-const subcmd = rawArgs[0];
-const subArgs = rawArgs.slice(1);
-
-if (subcmd === "task") {
-  await handleTaskCommand(subArgs);
-  process.exit(process.exitCode ?? 0);
-}
-
-if (subcmd === "task-worker") {
-  await handleTaskWorkerCommand(subArgs);
-  process.exit(process.exitCode ?? 0);
-}
-
-if (!PUBLIC_SUBCOMMANDS.has(subcmd)) {
-  process.stderr.write(`Unknown subcommand "${subcmd}".\n`);
-  printUsage(process.stderr);
-  process.exit(1);
-}
-
-if (subcmd === "result" || subcmd === "cancel") {
-  requirePositionalJobId(subcmd, subArgs);
-}
-
-let targetCwd = process.cwd();
-const forwardFlags = [];
-
-for (let i = 0; i < subArgs.length; i += 1) {
-  const arg = subArgs[i];
-  if (arg === "--") {
-    forwardFlags.push(...subArgs.slice(i));
-    break;
+  if (json) console.log(JSON.stringify(job));
+  else {
+    for (const diagnostic of job.diagnostics) console.error(diagnostic);
+    if (job.error) console.error(job.error);
+    if (
+      kind !== "status" &&
+      kind !== "cancel" &&
+      (job.status !== "completed" || job.cleanup.status === "unconfirmed")
+    ) {
+      console.error(summary(job));
+    }
+    if (kind === "cancel" || kind === "status") console.log(summary(job));
+    else process.stdout.write(render(job));
   }
-  if ((arg === "--cwd" || arg === "-C") && i + 1 < subArgs.length) {
-    targetCwd = resolve(targetCwd, subArgs[++i]);
-    continue;
-  }
-  if (arg.startsWith("--cwd=")) {
-    targetCwd = resolve(targetCwd, arg.slice("--cwd=".length));
-    continue;
-  }
-  forwardFlags.push(arg);
+  if (
+    job.workerError ||
+    job.status === "unconfirmed" ||
+    job.cleanup.status === "unconfirmed" ||
+    (kind === "cancel" && job.waitTimedOut) ||
+    (!["status", "cancel"].includes(kind) && job.status !== "completed")
+  )
+    process.exitCode = 1;
 }
 
-const stdinText = await readPipedStdin();
-if (subcmd === "review" && stdinText.length > 0) {
-  fail(
-    "`review` uses the built-in Codex diff reviewer and does not accept stdin focus text. Use `adversarial-review` when supplying custom focus instructions.",
-  );
-}
-
-const finalArgs = [COMPANION, subcmd, "--cwd", targetCwd, ...forwardFlags];
-if (subcmd === "adversarial-review" && stdinText.length > 0) {
-  if (!forwardFlags.includes("--")) {
-    finalArgs.push("--");
+const [kind, ...args] = process.argv.slice(2);
+if (kind === "--help" || kind === "-h") console.log(usage);
+else {
+  let options;
+  try {
+    options = parse(kind, args);
+    await main(kind, options);
+  } catch (error) {
+    if (options?.json) console.log(JSON.stringify({ error: error.message }));
+    else console.error(error.message);
+    process.exitCode = options ? 1 : 2;
   }
-  finalArgs.push(stdinText);
 }
-
-const child = spawn(process.execPath, finalArgs, {
-  cwd: targetCwd,
-  env: {
-    ...process.env,
-    CLAUDE_PLUGIN_DATA: STATE_ROOT,
-    DO_NOT_TRACK: "1",
-  },
-  stdio: ["ignore", "pipe", "pipe"],
-});
-
-child.stdout.on("data", (chunk) => process.stdout.write(chunk));
-child.stderr.on("data", (chunk) => process.stderr.write(chunk));
-child.on("error", (err) =>
-  fail(`Failed to start codex-companion runtime: ${err.message}`),
-);
-child.on("close", (code, signal) => {
-  if (signal) {
-    fail(`codex-companion terminated by signal ${signal}`);
-  }
-  process.exit(code ?? 1);
-});
