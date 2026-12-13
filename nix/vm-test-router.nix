@@ -146,8 +146,11 @@ let
         };
         systemd.services.vm-test-dnsmasq = {
           serviceConfig = {
-            Type = "simple";
-            ExecStart = "${pkgs.dnsmasq}/bin/dnsmasq --keep-in-foreground --conf-file=/run/vm-test/dnsmasq.conf";
+            # The parent exits successfully only after dnsmasq has bound its
+            # listeners. Policy activation waits for this startup handshake.
+            Type = "forking";
+            PIDFile = "/run/vm-test/dnsmasq.pid";
+            ExecStart = "${pkgs.dnsmasq}/bin/dnsmasq --pid-file=/run/vm-test/dnsmasq.pid --conf-file=/run/vm-test/dnsmasq.conf";
             Restart = "on-failure";
             MemoryMax = "32M";
           };
