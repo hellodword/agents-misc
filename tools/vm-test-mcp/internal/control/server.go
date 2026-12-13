@@ -198,11 +198,7 @@ func (s *Server) persist(docs ...record) {
 }
 func (s *Server) save(t *Task) {
 	if t.Ended != nil && t.DetailExpires == nil {
-		days := s.cfg.Storage.FailureDays
-		if t.State == "finished" && t.Conclusion == "passed" {
-			days = s.cfg.Storage.SuccessDays
-		}
-		expires := t.Ended.Add(time.Duration(days) * 24 * time.Hour)
+		expires := s.detailExpiry(&t.executionRecord)
 		t.DetailExpires = &expires
 	}
 	s.persist(t)
@@ -825,7 +821,7 @@ func (s *Server) degrade(t *Task, r *Runtime, err error) {
 	}
 	// A renewal may have completed between the observer's expiry snapshot and
 	// this transition. Never suspend a newly confirmed lease using stale data.
-	if wire.Safe(err).Code == "network_lease_expired" && time.Now().Before(t.lab().NetworkLeaseExpires) {
+	if wire.Safe(err).Code == "network_lease_expired" && t.lab().Network != "pending" && time.Now().Before(t.lab().NetworkLeaseExpires) {
 		s.mu.Unlock()
 		return
 	}
@@ -877,10 +873,13 @@ func (s *Server) readLog(name string, offset int64, limit int) (any, error) {
 		return nil, e
 	}
 	defer f.Close()
-	b := make([]byte, limit)
+	// Read one extra byte to distinguish an exactly full final window.
+	b := make([]byte, limit+1)
 	n, e := f.ReadAt(b, offset)
 	if e != nil && e != io.EOF {
 		return nil, e
 	}
-	return map[string]any{"data": base64.StdEncoding.EncodeToString(b[:n]), "next_offset": offset + int64(n), "eof": e == io.EOF}, nil
+	eof := n <= limit
+	n = min(n, limit)
+	return map[string]any{"data": base64.StdEncoding.EncodeToString(b[:n]), "next_offset": offset + int64(n), "eof": eof}, nil
 }

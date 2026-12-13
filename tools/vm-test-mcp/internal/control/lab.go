@@ -22,7 +22,7 @@ type LabState struct {
 	GUI                 *GUIOwnership         `json:"gui_ownership,omitempty"`
 	LAN                 string                `json:"lan,omitempty"`
 	DHCP                bool                  `json:"dhcp"`
-	DNS                 []string              `json:"dns"`
+	Egress              string                `json:"egress"`
 	Internet            bool                  `json:"internet"`
 	Network             string                `json:"network"`
 	Commands            []*Command            `json:"commands"`

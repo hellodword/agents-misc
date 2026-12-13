@@ -11,17 +11,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hellodword/agents-misc/vm-test-mcp/internal/network"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
 type heartbeatBackend struct {
 	fakeBackend
-	mode  atomic.Int32
-	calls atomic.Int32
+	mode     atomic.Int32
+	calls    atomic.Int32
+	applying chan bool
+	outcome  chan error
 }
 
 func (f *heartbeatBackend) Network(ctx context.Context, task *Task, protected []string, recover bool) (string, error) {
 	f.calls.Add(1)
+	if f.applying != nil {
+		select {
+		case f.applying <- task.lab().Internet:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		select {
+		case err := <-f.outcome:
+			if err != nil {
+				return "", networkStage(err, "policy_apply")
+			}
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	switch f.mode.Load() {
 	case 1:
 		<-ctx.Done()
@@ -32,19 +50,170 @@ func (f *heartbeatBackend) Network(ctx context.Context, task *Task, protected []
 	return f.fakeBackend.Network(ctx, task, protected, recover)
 }
 
-func networkFixture(t *testing.T) (*Server, *Task, *Runtime, *heartbeatBackend) {
+func networkBeforeFirstLease(t *testing.T) (*Server, *Task, *Runtime, *heartbeatBackend) {
 	t.Helper()
 	f := &heartbeatBackend{}
 	s, task, r := fixtureLab(t, f, time.Second)
 	task.lab().Network = "pending"
-	task.lab().LAN, task.lab().DNS, task.lab().DHCP, task.lab().Internet = s.cfg.VirtualBox.Network.LAN, s.cfg.VirtualBox.Network.DNS, true, true
+	task.lab().LAN, task.lab().Egress, task.lab().DHCP, task.lab().Internet = s.cfg.VirtualBox.Network.LAN, "host", true, true
 	for i, n := range task.lab().Nodes {
 		n.IPv4, n.MAC = fmt.Sprintf("10.77.0.%d", i+2), fmt.Sprintf("08:00:27:00:00:%02x", i+1)
 	}
+	return s, task, r, f
+}
+
+func networkFixture(t *testing.T) (*Server, *Task, *Runtime, *heartbeatBackend) {
+	t.Helper()
+	s, task, r, f := networkBeforeFirstLease(t)
 	if err := s.refreshNetworkContext(context.Background(), task, r, false); err != nil {
 		t.Fatal(err)
 	}
 	return s, task, r, f
+}
+
+func TestNetworkChangePublishesPendingUntilRouterConfirms(t *testing.T) {
+	s, task, r, backend := networkFixture(t)
+	inspect := func(internet bool, state string) float64 {
+		t.Helper()
+		view := taskView(t, s, task.ID)
+		if view["internet"] != internet || view["network"].(map[string]any)["state"] != state {
+			t.Fatalf("expected internet=%t, state=%s, got %+v", internet, state, view)
+		}
+		return view["revision"].(float64)
+	}
+	original := inspect(true, "ready")
+	s.heartbeatNetwork(t.Context(), task, r)
+	if inspect(true, "ready") != original {
+		t.Fatal("lease renewal changed the business revision")
+	}
+	backend.applying = make(chan bool, 1)
+	backend.outcome = make(chan error, 1)
+	apply := func(internet, recover bool, failure error) {
+		t.Helper()
+		result := make(chan error, 1)
+		a := NetworkRequest{}
+		if !recover {
+			a.Internet = &internet
+		}
+		go func() { _, err := s.changeNetwork(task.ID, a, recover); result <- err }()
+		select {
+		case sent := <-backend.applying:
+			if sent != internet {
+				t.Fatal("router received wrong policy", sent)
+			}
+		case err := <-result:
+			t.Fatal("update did not reach router", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("router did not receive policy")
+		}
+		pending := inspect(internet, "pending")
+		if pending <= original {
+			t.Fatal("unconfirmed change did not advance the revision")
+		}
+		backend.outcome <- failure
+		err := <-result
+		if (failure == nil) != (err == nil) {
+			t.Fatal("unexpected apply result", err)
+		}
+		state := "ready"
+		if failure != nil {
+			state = "degraded"
+		}
+		original = inspect(internet, state)
+		if original <= pending {
+			t.Fatal("policy outcome did not advance revision")
+		}
+	}
+	apply(false, false, nil)
+	apply(true, false, wire.Fail("backend_timeout", "router did not confirm"))
+	apply(true, true, nil)
+}
+
+func TestNetworkChangeCannotRenewAnExpiredLease(t *testing.T) {
+	s, task, _, backend := networkFixture(t)
+	task.lab().NetworkLeaseExpires = time.Now().Add(-time.Second)
+	calls := backend.calls.Load()
+	_, err := s.changeNetwork(task.ID, NetworkRequest{Internet: new(false)}, false)
+	if err == nil || wire.Safe(err).Code != "network_lease_expired" || backend.calls.Load() != calls {
+		t.Fatal("pending change bypassed lease expiry", err)
+	}
+	view := taskView(t, s, task.ID)
+	if view["internet"] != false || view["network"].(map[string]any)["state"] != "degraded" {
+		t.Fatal("failed change lost the declaration needed for recovery", view)
+	}
+}
+
+func TestHeartbeatCannotRenewAcrossLeaseDeadline(t *testing.T) {
+	s, task, r, backend := networkFixture(t)
+	backend.mode.Store(1)
+	previous := time.Now().UTC().Add(200 * time.Millisecond)
+	task.lab().NetworkLeaseExpires = previous
+	calls := backend.calls.Load()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	s.heartbeatNetwork(ctx, task, r)
+	a := task.lab().NetworkObservation
+	if backend.calls.Load() == calls || ctx.Err() != nil || !a.Deadline.Equal(previous) || a.Error == nil || a.Error.Code != "network_lease_expired" || task.lab().Network != "degraded" || !task.lab().NetworkLeaseExpires.Equal(previous) {
+		t.Fatal("in-flight renewal exceeded the confirmed lease", a, task.Public())
+	}
+}
+
+type endpointPolicyBackend struct {
+	*heartbeatBackend
+	entries   []network.Entry
+	opened    int
+	failClose bool
+}
+
+func (b *endpointPolicyBackend) Network(ctx context.Context, task *Task, protected []string, recover bool) (string, error) {
+	b.entries = taskPolicy(task, "10.0.2.0/24", 30, protected).Entries
+	return b.heartbeatBackend.Network(ctx, task, protected, recover)
+}
+func (b *endpointPolicyBackend) Endpoint(_ context.Context, _ *Task, _ *Endpoint, open bool) error {
+	if open {
+		b.opened++
+	} else if b.failClose {
+		return wire.Fail("backend_error", "NAT release failed")
+	}
+	return nil
+}
+
+func TestEndpointCloseExcludesPublicationDuringRecovery(t *testing.T) {
+	for _, failClose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release_failure=%v", failClose), func(t *testing.T) {
+			s, task, r, backend := networkFixture(t)
+			b := &endpointPolicyBackend{heartbeatBackend: backend, failClose: failClose}
+			s.backend = b
+			entry := &Endpoint{ID: wire.ID(), NodeID: task.lab().Nodes[0].ID, State: "open", Protocol: "tcp", GuestPort: 8080, RouterPort: 20000, LoopbackPort: 20000, HostPort: 20001}
+			task.lab().Endpoints = []*Endpoint{entry}
+			if err := s.refreshNetworkContext(t.Context(), task, r, false); err != nil || len(b.entries) != 1 {
+				t.Fatal("baseline endpoint missing", err, b.entries)
+			}
+			revision := func() float64 { return taskView(t, s, task.ID)["revision"].(float64) }
+			before := revision()
+			args := CloseEndpointRequest{TaskID: TaskID{task.ID}, EndpointID: entry.ID}
+			_, err := s.closeEndpoint(args)
+			if failClose {
+				if err == nil || entry.State != "release_failed" || task.lab().Network != "degraded" {
+					t.Fatal("release failure lost ownership", err, task.Public())
+				}
+				b.failClose = false
+				_, err = s.changeNetwork(task.ID, NetworkRequest{}, true)
+				if err != nil || len(b.entries) != 0 || b.opened != 0 || len(r.relays) != 0 || entry.State != "release_failed" {
+					t.Fatal("recovery republished a withdrawn endpoint", err, b.entries, b.opened, entry.State)
+				}
+				_, err = s.closeEndpoint(args)
+			}
+			after := revision()
+			if err != nil || len(b.entries) != 0 || entry.State != "closed" || after <= before {
+				t.Fatal("endpoint still published after release", err, b.entries, entry.State, before, after)
+			}
+			s.heartbeatNetwork(t.Context(), task, r)
+			if revision() != after {
+				t.Fatal("heartbeat had to reconcile a closed endpoint")
+			}
+		})
+	}
 }
 
 func TestOneLateHeartbeatPreservesLeaseAndReconcilesWithoutRecovery(t *testing.T) {
@@ -210,11 +379,17 @@ func TestStaleLeaseExpiryCannotDegradeNewConfirmation(t *testing.T) {
 }
 
 func TestNetworkRecoverAllowedWhileLabPreparing(t *testing.T) {
-	s, task, r, _ := networkFixture(t)
+	s, task, r, backend := networkBeforeFirstLease(t)
 	s.mu.Lock()
 	task.State = "preparing"
 	task.lab().Router.Preparation.Stage = "ready"
 	s.mu.Unlock()
+	if _, err := s.changeNetwork(task.ID, NetworkRequest{}, true); err == nil || wire.Safe(err).Code != "invalid_state" || backend.calls.Load() != 0 {
+		t.Fatalf("recovery raced the first router policy: %v", err)
+	}
+	if err := s.refreshNetworkContext(t.Context(), task, r, false); err != nil {
+		t.Fatal(err)
+	}
 	s.degrade(task, r, wire.Fail("network_degraded", "Router restarted while nodes were preparing"))
 	if task.lab().Network != "degraded" {
 		t.Fatalf("expected degraded network, got %s", task.lab().Network)

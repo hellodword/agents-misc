@@ -157,6 +157,94 @@ func (s *Server) refreshStorage(force bool) {
 	s.storageBlocked = err != nil || used > s.cfg.Storage.EvidenceBytes
 	s.mu.Unlock()
 }
+func (s *Server) detailExpiry(t *executionRecord) time.Time {
+	days := s.cfg.Storage.FailureDays
+	if t.State == "finished" && t.Conclusion == "passed" {
+		days = s.cfg.Storage.SuccessDays
+	}
+	return t.Ended.Add(time.Duration(days) * 24 * time.Hour)
+}
+
+func (s *Server) uploadExpiry(t *Transfer) time.Time {
+	updated := t.Updated
+	if updated.IsZero() {
+		updated = t.Created
+	}
+	return updated.Add(s.cfg.Storage.UploadIdle.Value())
+}
+
+type uploadRetention struct {
+	Reason              string     `json:"reason"`
+	EligibleAt          *time.Time `json:"eligible_at,omitempty"`
+	PressureReclaimable bool       `json:"pressure_reclaimable"`
+	DeleteWith          string     `json:"delete_with"`
+	CanDelete           bool       `json:"can_delete"`
+	NextAction          string     `json:"next_action"`
+	DeleteImpact        string     `json:"delete_impact"`
+}
+
+// Under s.mu, project retention from the same deadlines and settlement
+// checks used by reclaim and purge. Reading an upload never extends its life.
+func (s *Server) retention(t *Transfer) uploadRetention {
+	if t.TaskID == "" {
+		r := uploadRetention{
+			Reason: "unbound_idle", DeleteWith: "upload_delete", CanDelete: true,
+			NextAction:   "Bind the ready upload to an execution or use upload_delete if no longer needed",
+			DeleteImpact: "Cancels active writes and removes this upload and its reservation",
+		}
+		switch {
+		case t.State == "deleting":
+			r.Reason, r.CanDelete, r.NextAction = "deleting", false, "Check the existing upload_delete receipt"
+		case s.uploading[t.ID] != nil:
+			r.Reason = "active_write"
+		default:
+			expiry := s.uploadExpiry(t)
+			r.EligibleAt = &expiry
+		}
+		return r
+	}
+	r := uploadRetention{
+		Reason: "execution_active", DeleteWith: "execution_delete",
+		NextAction:   "Wait for execution, resource release and evidence handoff to complete",
+		DeleteImpact: "Removes the execution summary, all bound inputs and unpinned details. Pins and unexpired receipts remain.",
+	}
+	if t.State == "deleting" {
+		r.Reason, r.NextAction = "deleting", "Check the owning execution for input release"
+		return r
+	}
+	// Only the execution header is needed, even for a long archived lab.
+	var settled bool
+	var header []byte
+	var owner executionRecord
+	err := s.db.QueryRowContext(s.ctx, "SELECT settled,body FROM executions WHERE id=?", t.TaskID).Scan(&settled, &header)
+	if err != nil || json.Unmarshal(header, &owner) != nil {
+		r.Reason, r.NextAction = "execution_unknown", "Reconcile the owning execution before deletion"
+		return r
+	}
+	if owner.Ended == nil {
+		if t.Kind == "cache" {
+			r.NextAction = "Follow the Nix job. Verified import can release the cache when recovery no longer needs it."
+		}
+		return r
+	}
+	if !settled || s.pendingPurge(t.TaskID) != nil {
+		r.Reason, r.NextAction = "execution_settling", "Check outstanding operations, resource release and evidence handoff on the owning execution"
+		return r
+	}
+	expiry := s.detailExpiry(&owner)
+	r.Reason, r.CanDelete, r.NextAction = "execution_detail", true, "Use execution_delete with the execution_id only if the entire execution can be removed"
+	if until := s.performancePending[t.TaskID]; !until.IsZero() {
+		if until.After(expiry) {
+			expiry = until
+		}
+		r.DeleteImpact += " Deletion also cancels the pending diagnostic window."
+	} else {
+		r.PressureReclaimable = true
+	}
+	r.EligibleAt = &expiry
+	return r
+}
+
 func (s *Server) reclaim(now time.Time, pressure bool) error {
 	if pressure {
 		return s.reclaimPressure()
@@ -203,12 +291,7 @@ func (s *Server) reclaim(now time.Time, pressure bool) error {
 			if !s.performancePending[id].IsZero() {
 				return nil
 			}
-			days := s.cfg.Storage.FailureDays
-			if t.Conclusion == "passed" && t.State == "finished" {
-				days = s.cfg.Storage.SuccessDays
-			}
-			expired := !now.Before(t.Ended.Add(time.Duration(days) * 24 * time.Hour))
-			if expired {
+			if !now.Before(s.detailExpiry(&t.executionRecord)) {
 				if err := s.purge(t); err != nil {
 					return err
 				}
@@ -229,11 +312,7 @@ func (s *Server) reclaim(now time.Time, pressure bool) error {
 	err = func() error {
 		defer s.mu.Unlock()
 		for id, t := range s.transfers {
-			updated := t.Updated
-			if updated.IsZero() {
-				updated = t.Created
-			}
-			if t.TaskID == "" && s.uploading[id] == nil && !now.Before(updated.Add(s.cfg.Storage.UploadIdle.Value())) {
+			if t.TaskID == "" && s.uploading[id] == nil && !now.Before(s.uploadExpiry(t)) {
 				if err := s.removeTransfer(t); err != nil {
 					return err
 				}
@@ -246,7 +325,7 @@ func (s *Server) reclaim(now time.Time, pressure bool) error {
 		for id, o := range s.operations {
 			if o.State != "pending" && o.Ended != nil && now.Sub(*o.Ended) > time.Duration(s.cfg.Storage.SummaryDays)*24*time.Hour {
 				delete(s.operations, id)
-				delete(s.requests, o.RequestID)
+				delete(s.requests, requestKey(o.Tool, o.RequestID))
 			}
 		}
 		// Historical summaries and receipts remain queryable in SQLite, not in the
@@ -269,7 +348,7 @@ func (s *Server) reclaim(now time.Time, pressure bool) error {
 		for id, o := range s.operations {
 			if o.State != "pending" {
 				delete(s.operations, id)
-				delete(s.requests, o.RequestID)
+				delete(s.requests, requestKey(o.Tool, o.RequestID))
 			}
 		}
 		return nil

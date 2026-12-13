@@ -52,11 +52,16 @@ type WaitResult struct {
 
 // Revisions belong to entity rows and are committed with mutations. Reads never
 // create revision records or turn log/heartbeat observations into durable events.
-func (s *Server) revision(key string, _ any) int64 {
+func (s *Server) revision(key string) int64 {
 	parts := strings.Split(key, "/")
-	table := map[string]string{"lab": "executions", "nix_job": "executions", "command": "commands", "operation": "operations", "upload": "transfers"}[parts[0]]
+	table := map[string]string{"lab": "executions", "nix_job": "executions", "command": "commands", "operation": "operations"}[parts[0]]
 	var revision int64
-	if table != "" {
+	if parts[0] == "upload" {
+		// Binding advances the transfer row. After termination, resource
+		// release and evidence handoff can change retention independently.
+		_ = s.db.QueryRowContext(s.ctx, `SELECT t.revision + COALESCE(e.revision,0) FROM transfers t
+        LEFT JOIN executions e ON e.id=t.task_id AND e.ended IS NOT NULL WHERE t.id=?`, parts[1]).Scan(&revision)
+	} else if table != "" {
 		_ = s.db.QueryRowContext(s.ctx, "SELECT revision FROM "+table+" WHERE id=?", parts[1]).Scan(&revision)
 	}
 	return revision
@@ -83,7 +88,7 @@ func (s *Server) targetLocked(target WaitTarget, business bool) (TargetState, er
 		}
 		out.Summary = t.summaryView()
 		s.queueView(t, out.Summary.(map[string]any))
-		out.Revision = s.revision(key, taskCondition(t))
+		out.Revision = s.revision(key)
 		out.Attention = t.cleanupState() == "blocked" || t.Failure != nil || t.Terminal() && t.Conclusion != "passed" || t.Kind == "lab" && t.lab().Network == "degraded"
 		if t.Kind == "lab" {
 			out.Manual = t.labEvidenceState() == "blocked"
@@ -170,7 +175,7 @@ func (s *Server) targetLocked(target WaitTarget, business bool) (TargetState, er
 		}
 		c := command
 		out.Summary = c.publicStatus()
-		out.Revision = s.revision(key, commandCondition(c))
+		out.Revision = s.revision(key)
 		out.Attention = c.State == "uncertain" || c.State == "failed" || c.State == "cancelled" || c.State == "timed_out" || c.Observation.State == "unavailable" || c.Retained.Stdout.State == "incomplete" || c.Retained.Stderr.State == "incomplete" || diagnosticOutcome(c.outcome())
 		if business && c.Final && !oneOf(c.State, "failed", "uncertain") {
 			out.Attention = c.Observation.State == "unavailable" || c.Retained.Stdout.State == "incomplete" || c.Retained.Stderr.State == "incomplete"
@@ -211,7 +216,7 @@ func (s *Server) targetLocked(target WaitTarget, business bool) (TargetState, er
 			return out, err
 		}
 		out.Summary = s.operationView(o)
-		out.Revision = s.revision(key, []any{o.State, o.Error})
+		out.Revision = s.revision(key)
 		out.Attention = oneOf(o.State, "failed", "uncertain")
 		if target.Condition == "complete" {
 			out.Satisfied = o.State != "pending"
@@ -225,8 +230,8 @@ func (s *Server) targetLocked(target WaitTarget, business bool) (TargetState, er
 		if err != nil {
 			return out, err
 		}
-		out.Summary = map[string]any{"id": t.ID, "state": t.State, "bytes": t.Bytes, "uploading": s.uploading[t.ID] != nil}
-		out.Revision = s.revision(key, []any{t.State, t.Bytes, s.uploading[t.ID] != nil})
+		out.Summary = s.uploadSummary(t)
+		out.Revision = s.revision(key)
 		out.Attention = t.State == "deleting"
 		if target.Condition == "complete" {
 			out.Satisfied = t.State == "ready"

@@ -207,7 +207,7 @@ func TestNetworkChangesValidateAtomicallyAndRequireLeaseRecovery(t *testing.T) {
 	s, _ := testServer(t)
 	lab := createLab(t, s, "network-updates")
 	waitFor(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); v, _ := s.task(lab.ID); return v.State == "running" })
-	a := NetworkRequest{TaskChange: TaskChange{Change: Change{"update"}, TaskID: TaskID{lab.ID}}, DHCP: new(false), DNS: []string{"8.8.8.8"}, Nodes: []AddressRequest{{NodeID: lab.lab().Nodes[0].ID, IPv4: "10.77.0.80"}}}
+	a := NetworkRequest{TaskChange: TaskChange{Change: Change{"update"}, TaskID: TaskID{lab.ID}}, DHCP: new(false), Nodes: []AddressRequest{{NodeID: lab.lab().Nodes[0].ID, IPv4: "10.77.0.80"}}}
 	successful(t, s, "network_set", a)
 	a.RequestID = "conflict"
 	a.Nodes[0].IPv4 = "10.77.0.1"
@@ -216,7 +216,7 @@ func TestNetworkChangesValidateAtomicallyAndRequireLeaseRecovery(t *testing.T) {
 	}
 	s.mu.Lock()
 	v, _ := s.task(lab.ID)
-	if v.lab().DHCP || v.lab().DNS[0] != "8.8.8.8" || v.lab().Nodes[0].IPv4 != "10.77.0.80" {
+	if v.lab().DHCP || v.lab().Egress != "host" || v.lab().Nodes[0].IPv4 != "10.77.0.80" {
 		t.Fatal(v)
 	}
 	v.lab().NetworkUpdated = time.Now().Add(-time.Minute)
@@ -234,7 +234,7 @@ func TestRouterBootChangeRequiresExplicitRecovery(t *testing.T) {
 	b := &VBoxBackend{Config: testConfig(t)}
 	task := newTask("lab", 60)
 	task.lab().LAN = b.Config.VirtualBox.Network.LAN
-	task.lab().DNS = b.Config.VirtualBox.Network.DNS
+	task.lab().Egress = "host"
 	task.lab().Router = &Node{ID: wire.ID(), UUID: wire.UUID()}
 	task.lab().RouterBootID = wire.UUID()
 	if err := os.MkdirAll(b.runtime(task), 0700); err != nil {
@@ -308,6 +308,7 @@ func TestSlowGuestPollDoesNotStarveNetworkLease(t *testing.T) {
 	task := newTask("lab", 60)
 	task.State, task.lab().Network = "running", "ready"
 	task.lab().NetworkUpdated = time.Now().UTC()
+	task.lab().NetworkLeaseExpires = task.lab().NetworkUpdated.Add(time.Duration(c.VirtualBox.Network.LeaseSeconds) * time.Second)
 	task.lab().Nodes = []*Node{{ID: wire.ID(), State: "running", Preparation: Preparation{Stage: "ready"}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime := &Runtime{ctx: ctx, cancel: cancel}

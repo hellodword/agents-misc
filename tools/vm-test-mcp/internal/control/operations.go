@@ -76,7 +76,7 @@ func (s *Server) query(ctx context.Context, name string, args any) (result any, 
 		v := t.Public().(map[string]any)
 		if name != "lab_inspect" {
 			v = t.summaryView()
-			v["revision"] = s.revision(map[bool]string{true: "lab", false: "nix_job"}[t.Kind == "lab"]+"/"+t.ID, taskCondition(t))
+			v["revision"] = s.revision(map[bool]string{true: "lab", false: "nix_job"}[t.Kind == "lab"] + "/" + t.ID)
 		}
 		s.queueView(t, v)
 		if until := s.performancePending[t.ID]; !until.IsZero() {
@@ -127,7 +127,7 @@ func (s *Server) query(ctx context.Context, name string, args any) (result any, 
 		}
 		var v map[string]any
 		_ = json.Unmarshal(wire.JSON(c.publicStatus()), &v)
-		v["revision"] = s.revision("command/"+c.ID, commandCondition(c))
+		v["revision"] = s.revision("command/" + c.ID)
 		return v, nil
 	case CommandGetRequest:
 		t, e := s.task(a.TaskID.TaskID)
@@ -179,7 +179,7 @@ func (s *Server) query(ctx context.Context, name string, args any) (result any, 
 			return nil, wire.Fail("not_found", "Transfer not found")
 		}
 		v := s.transferView(t)
-		v["revision"] = s.revision("upload/"+t.ID, []any{t.State, t.Bytes, s.uploading[t.ID] != nil})
+		v["revision"] = s.revision("upload/" + t.ID)
 		return v, nil
 	case CaptureGetRequest:
 		var c Capture
@@ -265,7 +265,6 @@ func (s *Server) mutate(name string, args any, op *Operation) (any, error) {
 			return nil, e
 		}
 		if name == "execution_delete" {
-			delete(s.performancePending, t.ID)
 			if err := s.purge(t); err != nil {
 				return nil, err
 			}
@@ -455,15 +454,12 @@ func (s *Server) buildLab(a LabRequest, op *Operation) (*Task, error) {
 	t.ID = op.TaskID
 	t.lab().LAN = a.LAN
 	t.lab().DHCP = a.DHCP == nil || *a.DHCP
-	t.lab().DNS = append([]string{}, a.DNS...)
-	if a.DNS == nil {
-		t.lab().DNS = append([]string{}, s.cfg.VirtualBox.Network.DNS...)
-	}
+	t.lab().Egress = a.Egress
 	t.lab().RouterISO = s.cfg.VirtualBox.Router.ISO
-	t.lab().Internet = a.Internet == nil || *a.Internet
+	t.lab().Internet = *a.Internet
 	t.lab().Network = "pending"
 	t.lab().RouterPassword = wire.ID() + wire.ID()
-	policy := network.Policy{LAN: a.LAN, WAN: s.cfg.VirtualBox.Network.WAN, DHCP: t.lab().DHCP, Internet: t.lab().Internet, DNS: t.lab().DNS, LeaseSeconds: s.cfg.VirtualBox.Network.LeaseSeconds}
+	policy := network.Policy{LAN: a.LAN, WAN: s.cfg.VirtualBox.Network.WAN, DHCP: t.lab().DHCP, Internet: t.lab().Internet, Egress: t.lab().Egress, LeaseSeconds: s.cfg.VirtualBox.Network.LeaseSeconds}
 	used := map[string]bool{}
 	for _, n := range a.Nodes {
 		if n.IPv4 != "" {
@@ -807,7 +803,11 @@ func (s *Server) changeNetwork(id string, a NetworkRequest, recover bool) (any, 
 		if t.State == "running" {
 			return true
 		}
-		return recover && t.State == "preparing" && t.lab().Router != nil && t.lab().Router.Intent && !t.lab().Router.Cleaned
+		// Startup owns the router through its first policy acknowledgement.
+		// Node preparation can then proceed concurrently with recovery.
+		lab := t.lab()
+		return recover && t.State == "preparing" && !lab.NetworkUpdated.IsZero() &&
+			lab.Router != nil && lab.Router.Intent && !lab.Router.Cleaned
 	}
 	s.mu.Lock()
 	t, e := s.task(id)
@@ -816,7 +816,7 @@ func (s *Server) changeNetwork(id string, a NetworkRequest, recover bool) (any, 
 		r = s.runtime[id]
 		if !canMutate(t) || r == nil {
 			if recover {
-				e = wire.Fail("invalid_state", "Network recovery requires a preparing or running lab with an allocated router")
+				e = wire.Fail("invalid_state", "Network recovery requires the initial router policy to have been confirmed in a preparing or running lab")
 			} else {
 				e = wire.Fail("invalid_state", "A running lab is required")
 			}
@@ -852,9 +852,6 @@ func (s *Server) changeNetwork(id string, a NetworkRequest, recover bool) (any, 
 	if a.DHCP != nil {
 		proposal.lab().DHCP = *a.DHCP
 	}
-	if a.DNS != nil {
-		proposal.lab().DNS = append([]string{}, a.DNS...)
-	}
 	seen := map[string]bool{}
 	for _, addr := range a.Nodes {
 		n, err := proposal.Node(addr.NodeID)
@@ -870,7 +867,10 @@ func (s *Server) changeNetwork(id string, a NetworkRequest, recover bool) (any, 
 		s.mu.Unlock()
 		return nil, err
 	}
-	t.lab().Internet, t.lab().DHCP, t.lab().DNS = proposal.lab().Internet, proposal.lab().DHCP, proposal.lab().DNS
+	// Publish the declaration and its unconfirmed status together. Recovery
+	// needs this same declaration even after a failed policy application.
+	t.lab().Network = "pending"
+	t.lab().Internet, t.lab().DHCP = proposal.lab().Internet, proposal.lab().DHCP
 	for i, n := range proposal.lab().Nodes {
 		t.lab().Nodes[i].IPv4 = n.IPv4
 	}
@@ -885,7 +885,7 @@ func (s *Server) changeNetwork(id string, a NetworkRequest, recover bool) (any, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return map[string]any{"task": t.Public(), "guest_network_refresh_required": a.DHCP != nil || a.DNS != nil || len(a.Nodes) > 0}, nil
+	return map[string]any{"task": t.Public(), "guest_network_refresh_required": a.DHCP != nil || len(a.Nodes) > 0}, nil
 }
 func (s *Server) createEndpoint(a EndpointRequest, id string) (any, error) {
 	if !oneOf(a.Protocol, "tcp", "udp") || a.Port < 1 || a.Port > 65535 {
@@ -1043,7 +1043,7 @@ func (s *Server) closeEndpoint(a CloseEndpointRequest) (any, error) {
 	if relay != nil {
 		relay.Close()
 	}
-	if e = s.backend.Endpoint(ctx, tc, ec, false); e == nil && tc.lab().Network == "ready" {
+	if e = s.backend.Endpoint(ctx, tc, ec, false); e == nil && oneOf(tc.lab().Network, "ready", "suspect") {
 		e = s.refreshNetworkContext(ctx, t, r, false)
 	}
 	s.mu.Lock()
@@ -1109,21 +1109,28 @@ func (s *Server) media(a MediaRequest) (any, error) {
 	}
 	return result, err
 }
-func (s *Server) purge(t *Task) error {
-	if !t.settled() {
-		return wire.Fail("invalid_state", "Execution, resource release and evidence handoff must be complete")
-	}
-	delete(s.performancePending, t.ID)
+func (s *Server) pendingPurge(executionID string) error {
 	for id, x := range s.transfers {
-		if x.TaskID == t.ID && s.uploading[id] != nil {
+		if x.TaskID == executionID && s.uploading[id] != nil {
 			return wire.Fail("conflict", "An upload is still settling")
 		}
 	}
 	for _, o := range s.operations {
-		if o.TaskID == t.ID && o.State == "pending" && o.Tool != "execution_delete" {
+		if o.TaskID == executionID && o.State == "pending" && o.Tool != "execution_delete" {
 			return wire.Fail("conflict", "An operation is still settling")
 		}
 	}
+	return nil
+}
+
+func (s *Server) purge(t *Task) error {
+	if !t.settled() {
+		return wire.Fail("invalid_state", "Execution, resource release and evidence handoff must be complete")
+	}
+	if err := s.pendingPurge(t.ID); err != nil {
+		return err
+	}
+	delete(s.performancePending, t.ID)
 	s.mu.Unlock()
 	s.evidenceMu.Lock()
 	defer s.evidenceMu.Unlock()

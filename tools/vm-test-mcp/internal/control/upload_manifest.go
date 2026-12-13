@@ -144,8 +144,10 @@ func (s *Server) deleteUpload(id string) (any, error) {
 		return nil, err
 	}
 	if t.TaskID != "" {
+		retention := s.retention(t)
+		details := map[string]any{"upload_id": id, "execution_id": t.TaskID, "retention": retention}
 		s.mu.Unlock()
-		return nil, wire.Fail("protected", "Bound input follows its execution lifecycle")
+		return nil, &wire.Error{Code: "protected", Category: "precondition", Retry: "after_change", Message: "Bound input follows its execution lifecycle", NextAction: retention.NextAction, Details: details}
 	}
 	t.State = "deleting"
 	s.persist(t)

@@ -276,10 +276,9 @@ func (b *VBoxBackend) Prepare(ctx context.Context, t *Task, n *Node) error {
 	}
 	if router {
 		args = append(args, "--nictype1", "82540EM", "--nictype2", "82540EM", "--firmware", "efi64", "--x86-long-mode", "on", "--ioapic", "on", "--boot1", "dvd", "--boot2", "none", "--boot3", "none", "--boot4", "none", "--graphicscontroller", "vmsvga", "--vram", "16", "--nic2", "nat", "--nat-net2", b.Config.VirtualBox.Network.WAN, "--cable-connected2", "on", "--mac-address2", "080027"+t.ID[6:12])
-		// libslirp translates UDP forwarding replies back to the host's
-		// loopback relay. Without this, it drops those replies. The router's
-		// nftables policy still rejects guest-initiated host access and only
-		// permits this return path for registered, connection-marked entries.
+		// libslirp needs loopback access for published UDP replies and the
+		// host-real resolver. Only the router can use the DNS upstream.
+		// Guest-initiated host access stays blocked by the forward chain.
 		args = append(args, "--nat-localhostreachable2", "on")
 	}
 	if _, e = b.run(ctx, args...); e != nil {
@@ -961,7 +960,11 @@ func (b *VBoxBackend) Network(ctx context.Context, t *Task, protected []string, 
 		return "", networkStage(e, "policy_upload")
 	}
 	reportNetworkProgress(ctx, "policy_apply")
-	_, e = b.guestExec(ctx, t, t.lab().Router, "apply", "--request", remote)
+	args := []string{"apply", "--request", remote}
+	if recover || t.lab().initialNetwork() {
+		args = append(args, "--new-lease")
+	}
+	_, e = b.guestExec(ctx, t, t.lab().Router, args...)
 	return status.BootID, networkStage(e, "policy_apply")
 }
 func (b *VBoxBackend) Endpoint(ctx context.Context, t *Task, e *Endpoint, open bool) error {
@@ -1046,12 +1049,12 @@ func (b *VBoxBackend) capture(ctx context.Context, t *Task, n *Node, a NodeActio
 }
 
 func taskPolicy(t *Task, wan string, seconds int, protected []string) network.Policy {
-	p := network.Policy{LAN: t.lab().LAN, WAN: wan, DHCP: t.lab().DHCP, Internet: t.lab().Internet, DNS: t.lab().DNS, Protected: protected, LeaseSeconds: seconds}
+	p := network.Policy{LAN: t.lab().LAN, WAN: wan, DHCP: t.lab().DHCP, Internet: t.lab().Internet, Egress: t.lab().Egress, Protected: protected, LeaseSeconds: seconds}
 	for _, n := range t.lab().Nodes {
 		p.Nodes = append(p.Nodes, network.Lease{Name: n.Name, MAC: n.MAC, IPv4: n.IPv4})
 	}
 	for _, e := range t.lab().Endpoints {
-		if e.State != "closed" {
+		if e.publishRequested() {
 			n, _ := t.Node(e.NodeID)
 			p.Entries = append(p.Entries, network.Entry{Protocol: e.Protocol, Port: e.RouterPort, IPv4: n.IPv4, GuestPort: e.GuestPort})
 		}

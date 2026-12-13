@@ -236,24 +236,30 @@ func TestStartupInterruptsOnlyRecoveredExecutions(t *testing.T) {
 	}
 }
 
-func TestStreamableHTTPCancellationRetainsQueuedExecution(t *testing.T) {
+func streamableClient(t *testing.T) (*Server, *mcp.ClientSession) {
+	t.Helper()
 	cfg := testConfig(t)
 	cfg.Service.Hosts, cfg.Service.Origins = nil, nil
 	s, err := New(cfg, &fakeBackend{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(s.Close)
 	s.Start()
 	srv := httptest.NewServer(s.Handler())
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	client := mcp.NewClient(&mcp.Implementation{Name: "transport-test", Version: "1"}, nil)
 	httpClient := &http.Client{Transport: testBearerTransport{token: cfg.Service.Token}}
 	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: httpClient, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	t.Cleanup(func() { _ = session.Close() })
+	return s, session
+}
+
+func TestStreamableHTTPCancellationRetainsQueuedExecution(t *testing.T) {
+	_, session := streamableClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	first, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "lab_create", Arguments: LabRequest{RequestID: "http-occupier", Nodes: []NodeRequest{}}})
@@ -356,7 +362,21 @@ func TestFiniteCommandsWaitForGroupAndRetainedOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cont := nonBlocking.(map[string]any)["wait"].(WaitResult).Continue; len(cont) != 1 {
-		t.Fatal("command_start wait_seconds=0 omitted continuation", nonBlocking)
+	snap := nonBlocking.(map[string]any)
+	initial := snap["operation"].(map[string]any)
+	cont := snap["wait"].(WaitResult).Continue
+	if len(cont) != 1 || initial["state"] == "pending" && (cont[0].Kind != "operation" || cont[0].ID != initial["id"]) {
+		t.Fatal("missing or premature command continuation", snap)
+	}
+	args.WaitSeconds = new(1)
+	repeated, err := s.Call(ctx, "command_start", wire.JSON(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := repeated.(map[string]any)
+	op := reply["operation"].(map[string]any)
+	target := reply["wait"].(WaitResult).Targets[0]
+	if op["id"] != initial["id"] || op["state"] != "succeeded" || target.ID != initial["target_id"] || target.Kind != "command" || target.Condition != "complete" {
+		t.Fatal("retry failed to follow original dispatch to a single command", reply)
 	}
 }

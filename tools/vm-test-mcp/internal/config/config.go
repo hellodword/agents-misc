@@ -98,7 +98,6 @@ type Router struct {
 type Network struct {
 	LAN                 string   `yaml:"lan"`
 	WAN                 string   `yaml:"wan"`
-	DNS                 []string `yaml:"dns"`
 	Protected           []string `yaml:"protected_cidrs"`
 	PublicHostAddresses []string `yaml:"public_host_addresses"`
 	Listen              string   `yaml:"listen"`
@@ -137,7 +136,7 @@ func Defaults() Config {
 		Service: Service{Listen: "127.0.0.1:8765"},
 		Tasks:   Tasks{DefaultTimeout: Duration(time.Hour), MaxDuration: Duration(24 * time.Hour), CleanupTimeout: Duration(5 * time.Minute), EvidenceTimeout: Duration(5 * time.Minute)},
 		VirtualBox: VirtualBox{StartupParallelism: 1, StartupTimeout: Duration(10 * time.Minute), ShutdownTimeout: Duration(time.Minute), UnavailableAfter: Duration(30 * time.Second),
-			Network: Network{LAN: "10.77.0.0/24", WAN: "10.0.2.0/24", DNS: []string{"1.1.1.1", "9.9.9.9"}, Listen: "127.0.0.1", Sources: []string{"127.0.0.1/32"}, PortMin: 20000, PortMax: 29999, LeaseSeconds: 30}},
+			Network: Network{LAN: "10.77.0.0/24", WAN: "10.0.2.0/24", Listen: "127.0.0.1", Sources: []string{"127.0.0.1/32"}, PortMin: 20000, PortMax: 29999, LeaseSeconds: 30}},
 		Nix: Worker{ControllerUID: -1, Nix: "nix"}, Storage: Storage{SuccessDays: 1, FailureDays: 7, SummaryDays: 30, EvidenceBytes: 40 << 30, LowWaterBytes: 32 << 30, InputBytes: 16 << 30, UploadIdle: Duration(time.Hour), MaxUploadBytes: 8 << 30},
 		Executor: executorDefaults(),
 	}
@@ -307,8 +306,8 @@ func (c *Config) Validate() error {
 		return bad("LAN must be a canonical RFC1918 IPv4 subnet /8 through /29")
 	}
 	wan, e := netip.ParsePrefix(c.VirtualBox.Network.WAN)
-	if e != nil || !wan.Addr().Is4() || wan != wan.Masked() || wan.Bits() > 28 || lan.Overlaps(wan) {
-		return bad("WAN subnet")
+	if e != nil || !NATWAN(wan, lan) {
+		return bad("WAN must be a canonical IPv4 subnet with room for NAT hosts through +15 (/27 or larger) and separate from LAN")
 	}
 	if a, e := netip.ParseAddr(c.VirtualBox.Network.Listen); e != nil || !a.Is4() {
 		return bad("endpoint IPv4 listener")
@@ -322,17 +321,24 @@ func (c *Config) Validate() error {
 			return bad("invalid IPv4 CIDR")
 		}
 	}
-	for _, s := range append(append([]string{}, c.VirtualBox.Network.DNS...), c.VirtualBox.Network.PublicHostAddresses...) {
+	for _, s := range c.VirtualBox.Network.PublicHostAddresses {
 		a, e := netip.ParseAddr(s)
 		if e != nil || !a.Is4() {
 			return bad("invalid IPv4 address")
 		}
 	}
-	if len(c.VirtualBox.Network.DNS) == 0 || len(c.VirtualBox.Network.DNS) > 8 || c.VirtualBox.Network.PortMin < 1024 || c.VirtualBox.Network.PortMax > 65535 || c.VirtualBox.Network.PortMin > c.VirtualBox.Network.PortMax || c.VirtualBox.Network.LeaseSeconds < 10 || c.VirtualBox.Network.LeaseSeconds > 120 {
+	if c.VirtualBox.Network.PortMin < 1024 || c.VirtualBox.Network.PortMax > 65535 || c.VirtualBox.Network.PortMin > c.VirtualBox.Network.PortMax || c.VirtualBox.Network.LeaseSeconds < 10 || c.VirtualBox.Network.LeaseSeconds > 120 {
 		return bad("network limits")
 	}
 	return nil
 }
+
+// VirtualBox uses network +2 for the gateway, +3 for DNS and +15 for
+// the router. The latter must be a host address, distinct from broadcast.
+func NATWAN(wan, lan netip.Prefix) bool {
+	return wan.Addr().Is4() && wan.Addr().IsGlobalUnicast() && wan == wan.Masked() && wan.Bits() <= 27 && !lan.Overlaps(wan)
+}
+
 func PrivateLAN(p netip.Prefix) bool {
 	if !p.Addr().Is4() || p != p.Masked() || p.Bits() > 29 {
 		return false

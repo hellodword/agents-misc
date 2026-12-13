@@ -1,10 +1,18 @@
 package control
 
+import "github.com/hellodword/agents-misc/vm-test-mcp/internal/network"
+
 // Normalize fixed defaults before hashing. Environment-dependent defaults are
 // resolved once when building the durable execution at admission.
 func normalizeArguments(args any) any {
 	switch a := args.(type) {
 	case LabRequest:
+		if a.Egress == "" {
+			a.Egress = network.Host
+		}
+		if a.Internet == nil {
+			a.Internet = new(true)
+		}
 		a.WaitSeconds = nil
 		return a
 	case NixRequest:

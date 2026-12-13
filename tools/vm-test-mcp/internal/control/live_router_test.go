@@ -64,7 +64,7 @@ func TestRouterOnlyLabLifecycle(t *testing.T) {
 			}
 			s.Start()
 			defer s.Close()
-			op := successful(t, s, "lab_create", LabRequest{RequestID: "router-only", Nodes: []NodeRequest{}})
+			op := successful(t, s, "lab_create", LabRequest{RequestID: "router-only", Nodes: []NodeRequest{}, Egress: "host-real", Internet: new(false)})
 			id := op.Result.(map[string]any)["id"].(string)
 			waitFor(t, func() bool {
 				s.mu.Lock()
@@ -79,8 +79,22 @@ func TestRouterOnlyLabLifecycle(t *testing.T) {
 				if gui != "auto" {
 					t.Fatal("router-only lab changed the global GUI policy")
 				}
-				off := false
-				successful(t, s, "network_set", NetworkRequest{TaskChange: TaskChange{Change: Change{"router-network"}, TaskID: TaskID{id}}, Internet: &off, DHCP: &off, DNS: []string{"9.9.9.9"}})
+				inspect := func(internet bool) {
+					t.Helper()
+					result, err := s.Call(t.Context(), "lab_inspect", wire.JSON(TaskID{id}))
+					if err != nil {
+						t.Fatal(err)
+					}
+					v := result.(map[string]any)
+					if v["internet"] != internet || v["egress"] != "host-real" || v["dhcp"] != true || v["network"].(map[string]any)["state"] != "ready" {
+						t.Fatal(v)
+					}
+				}
+				inspect(false)
+				successful(t, s, "network_set", NetworkRequest{TaskChange: TaskChange{Change: Change{"router-network"}, TaskID: TaskID{id}}, Internet: new(true)})
+				inspect(true)
+				successful(t, s, "network_recover", TaskChange{Change: Change{"router-recover"}, TaskID: TaskID{id}})
+				inspect(true)
 				successful(t, s, "lab_finish", FinishRequest{TaskChange: TaskChange{Change: Change{"router-finish"}, TaskID: TaskID{id}}, Conclusion: "passed", Summary: "Router configuration verified"})
 			}
 			waitFor(t, func() bool {

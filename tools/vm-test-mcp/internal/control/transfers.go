@@ -89,7 +89,7 @@ func (s *Server) uploadAllowed(t *Transfer) error {
 }
 
 func (s *Server) capURL(kind, id, right string) (string, time.Time) {
-	expires := time.Now().UTC().Add(time.Hour)
+	expires := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	return s.capability(kind, id, right, expires), expires
 }
 func (s *Server) capability(kind, id, right string, expires time.Time) string {
@@ -126,6 +126,10 @@ func (s *Server) decodeCap(token string) (capability, error) {
 	}
 	return c, nil
 }
+func (s *Server) uploadSummary(t *Transfer) map[string]any {
+	return map[string]any{"id": t.ID, "execution_id": t.TaskID, "kind": t.Kind, "state": t.State, "uploading": s.uploading[t.ID] != nil, "bytes": t.Bytes, "retention": s.retention(t)}
+}
+
 func (s *Server) transferView(t *Transfer) map[string]any {
 	right := "read"
 	canUpload := s.uploadAllowed(t) == nil
@@ -133,7 +137,10 @@ func (s *Server) transferView(t *Transfer) map[string]any {
 		right = "write"
 	}
 	u, expires := s.capURL("transfer", t.ID, right)
-	return map[string]any{"id": t.ID, "execution_id": t.TaskID, "kind": t.Kind, "state": t.State, "can_upload": canUpload, "uploading": s.uploading[t.ID] != nil, "bytes": t.Bytes, "object_count": len(t.Objects), "reserved_bytes": t.ReservedBytes, "manifest_digest": t.ManifestDigest, "url": u, "expires": expires}
+	v := s.uploadSummary(t)
+	v["can_upload"], v["object_count"], v["reserved_bytes"] = canUpload, len(t.Objects), t.ReservedBytes
+	v["manifest_digest"], v["url"], v["expires"] = t.ManifestDigest, u, expires
+	return v
 }
 func (s *Server) createTransfer(a TransferRequest, id string) (any, error) {
 	if a.Kind != "file" && a.Kind != "cache" {

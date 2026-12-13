@@ -162,7 +162,7 @@ func TestRouterRestartRequiresExplicitRecoveryAndOwnership(t *testing.T) {
 			b := &VBoxBackend{Config: testConfig(t)}
 			task := newTask("lab", 60)
 			task.lab().LAN = b.Config.VirtualBox.Network.LAN
-			task.lab().DNS = b.Config.VirtualBox.Network.DNS
+			task.lab().Egress = "host"
 			task.lab().Router = &Node{ID: wire.ID(), UUID: wire.UUID(), MAC: "08:00:27:12:34:56"}
 			task.lab().RouterPassword = wire.ID() + wire.ID()
 			if e := os.MkdirAll(b.runtime(task), 0700); e != nil {

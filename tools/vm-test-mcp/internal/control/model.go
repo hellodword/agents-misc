@@ -33,7 +33,7 @@ type LabRequest struct {
 	Nodes          []NodeRequest `json:"nodes"`
 	LAN            string        `json:"lan,omitempty"`
 	DHCP           *bool         `json:"dhcp,omitempty"`
-	DNS            []string      `json:"dns,omitempty"`
+	Egress         string        `json:"egress,omitempty"`
 	Internet       *bool         `json:"internet,omitempty"`
 	TimeoutSeconds int           `json:"timeout_seconds,omitempty"`
 	WaitSeconds    *int          `json:"wait_seconds,omitempty"`
@@ -117,6 +117,13 @@ type Endpoint struct {
 	LoopbackPort int    `json:"loopback_port"`
 	State        string `json:"state"`
 }
+
+// Only an outstanding publication request can be restored after a fault.
+// An unsuccessful release still owns its ports, but must stay unpublished.
+func (e *Endpoint) publishRequested() bool {
+	return oneOf(e.State, "opening", "open", "suspended")
+}
+
 type Capture struct {
 	ID         string `json:"id"`
 	NodeID     string `json:"node_id"`
@@ -338,7 +345,7 @@ func (t *Task) Public() any {
 		decodeMap(v, snapshot)
 		return snapshot
 	}
-	v["lan"], v["dhcp"], v["dns"] = t.lab().LAN, t.lab().DHCP, t.lab().DNS
+	v["lan"], v["dhcp"], v["egress"] = t.lab().LAN, t.lab().DHCP, t.lab().Egress
 	v["internet"] = t.lab().Internet
 	v["network"] = map[string]any{"state": t.lab().Network, "policy_updated": t.lab().NetworkUpdated, "lease_expires": t.lab().NetworkLeaseExpires, "router_identity": routerIdentity(t), "observation": t.lab().NetworkObservation}
 	v["result"] = t.result()
@@ -528,7 +535,13 @@ func (l *LabState) condition() any {
 			nodes = append(nodes, []any{n.ID, n.State, n.Preparation.Stage, n.Health.VirtualBox.State, n.Health.GuestControl.State, n.Health.Commands.State, n.Cleaned, n.CleanupSteps})
 		}
 	}
-	return []any{l.Network, nodes, l.Collection, l.Evidence}
+	endpoints := []any{}
+	for _, e := range l.Endpoints {
+		if e.State != "closed" {
+			endpoints = append(endpoints, []any{e.ID, e.State})
+		}
+	}
+	return []any{l.Network, l.NetworkPolicyHash, endpoints, nodes, l.Collection, l.Evidence}
 }
 func (j *NixJobState) condition() any { return []any{j.NixExecution, j.Evidence, j.HandoffComplete} }
 

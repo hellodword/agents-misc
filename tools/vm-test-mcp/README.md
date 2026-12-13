@@ -129,29 +129,46 @@ and executor state directories.
    independent clones with separate UUIDs, MACs and disks.
 3. Creation waits for readiness and returns `{operation, wait}`. If the 600-second
    window expires, call `wait` with its `continue` targets. Read `lab_inspect` for
-   node IDs. Identical retries reuse the receipt; changed parameters conflict.
-4. Use `command_start` with guest argv and optional `wait_seconds` (`0..600`; finite mode waits for completion, explicit
-   service/interactive mode waits for start), `command_read` for output and `command_input`
-   for numbered stdin packets/EOF. `expected_exit_codes` defaults to `[0]`. Unexpected
-   exits schedule diagnostics for the affected node; the caller supplies the lab conclusion.
+   node IDs. Identical business inputs reuse the receipt.
+4. Use `command_start` with guest argv. The operation reserves `target_id` before
+   dispatch. If `pending`, repeat the same request with the same `request_id`
+   and adjust only `wait_seconds`, or pass `wait.continue` as `targets` to `wait`.
+   After `succeeded`, use `operation.result.id` as `command_id` for `command_get`,
+   `command_read` and numbered `command_input` packets. For `uncertain`, reconcile
+   the receipt, reserved target and actual command state before any new dispatch.
+   The default `finite` mode waits for exit, process-group cleanup and output
+   retention. Explicit `service` or `interactive` mode waits for start. Probe
+   application readiness separately. Unexpected exits outside `expected_exit_codes`
+   (default `[0]`) schedule diagnostics for the affected node.
 5. Deliver ready inputs through `guest_file_put`; reuse them across nodes in the
    same lab. Read fresh capabilities with `upload_get`. Collect files or guest tar
    archives with `guest_file_get`, and retrieve evidence through `evidence_get`.
 6. Submit `passed`, `failed` or `inconclusive` and a summary through `lab_finish`.
    Confirm `cleanup.state: complete` before the next executor batch. Report an
    administrator blocker with its concrete resource cause and continue independent
-   local edits, analysis or reporting;
-   evidence defaults to 1 day for success or 7 days otherwise; pin needed evidence. Abandon queued/preparing tasks
-   with `lab_cancel`. Later batches use a new execution identity. Extend only for
+   local work. Pin evidence needed beyond the retention period. Abandon queued
+   or preparing tasks with `lab_cancel`. Later batches use a new execution identity. Extend only for
    concrete continued work using `lab_extend(seconds=…, reason=…)`.
 
 The [API contract](contract.md) describes parameters, errors and transfer routes.
 The distributed [VirtualBox workflow](../../.agents/skills/virtualbox-vm-test/SKILL.md)
 and [NixOS workflow](../../.agents/skills/nixos-vm-test/SKILL.md) describe execution.
 
-Evidence budgets are 40 GiB across controller/worker with reclamation to 32 GiB; input staging is 16 GiB,
-with 8 GiB per upload. Protected data can pause admissions while cleanup remains
-available. Summary/receipt retention is 30 days; pins survive until unpin.
+`upload_get.expires` describes only the access URL. `upload_get` and `upload_list`
+report the owning `execution_id`, bytes and `retention` with the reason, eligibility
+time when known, and cleanup options. Use `upload_delete` for an unbound upload.
+`lab_finish` records the conclusion, collects evidence and releases lab resources.
+After resource release and evidence handoff, `execution_delete` removes the
+execution summary, all bound inputs and unpinned details together. Use it only
+when the entire execution can be removed. Pins and live receipts remain independent.
+
+Defaults allow one idle hour for unbound uploads, one day after successful
+execution for details and bound lab inputs, seven days for other outcomes, and
+30 days for summaries and receipts. Pins persist until released. Pressure can
+reclaim eligible details earlier. See `service_get.limits` for configured values.
+The evidence budget defaults to 40 GiB with reclamation to 32 GiB, and input
+staging to 16 GiB with 8 GiB per upload. Protected data can pause admissions
+while cleanup remains available.
 VirtualBox guest S3 sleep/S4 hibernation are unsupported; hypervisor pause/resume
 remains supported.
 
@@ -173,28 +190,68 @@ start their individual timeout only when dispatched. The lab's execution deadlin
 includes this waiting time. Explicit runtime power operations use caller-selected
 concurrency.
 
-Public IPv4 TCP/UDP egress defaults on. The router filters non-public IANA ranges,
-host addresses and administrator-protected ranges, including its own connections.
-IPv6 is available between LAN guests, without managed egress/publication.
+Choose the lab's fixed `egress` at creation. Both modes use the host's network
+and routing policy. The router filters directly visible host addresses, internal
+networks, administrator-protected CIDRs and other non-public destinations.
+
+- `host` (default) forwards DNS through VirtualBox NAT DNS to the host resolver.
+  It permits managed TCP/UDP to FakeIP addresses in `198.18.0.0/15` after host
+  and administrator protections. The host resolves the final destination and
+  applies its own access rules. The router only sees the FakeIP.
+- `host-real` uses the host's real-address DNS listener on `127.0.0.1:5300`.
+  Choose this for browsers or clients that require public destination addresses.
+  The router filters the resolved IPv4 address. Multiple domains sharing an IP
+  can limit domain recognition when the host routes a connection.
+
+For example, create a lab for a restricted browser using a configured template.
+
+```json
+{
+  "request_id": "restricted-browser",
+  "egress": "host-real",
+  "nodes": [{ "name": "producer", "template": "linux" }]
+}
+```
+
+The router sends public TCP/UDP port 53 queries through the selected DNS path,
+keeps local registrations and leaves LAN DNS services available. It uses one
+upstream with no fallback or public cache. IPv6 stays within the LAN.
 `endpoint_open` publishes TCP/UDP through a source-filtered host relay and
 loopback-only VirtualBox NAT forwarding. Source rewriting is allowed.
-The router enables NAT loopback access for UDP forwarding replies; its nftables
-policy continues to block guest-initiated connections to host addresses.
+
+Public IPv4 TCP/UDP and upstream DNS default on. Pass `internet: false` to
+`lab_create` for an offline start. To disconnect after initialization, use
+`network_set` with the lab ID.
+
+```json
+{
+  "request_id": "offline-test",
+  "lab_id": "<lab-id>",
+  "internet": false
+}
+```
+
+This revokes ordinary outbound connections and retains LAN, DHCP, local DNS,
+Guest Control and published access. To restore the original DNS path, call
+`network_set` with a fresh request ID and `internet: true`. `lab_inspect`
+reports the declared `egress` and `internet`. During a change, `network.state`
+is `pending` until the router confirms the policy as `ready`. If application
+fails, the declaration remains available for recovery in `degraded`.
+Create a new lab for a different resolver policy.
 
 Policy updates are nftables transactions. Expiring leases require control
 heartbeats. A late heartbeat marks policy observation `suspect` while the last
-confirmed, unchanged lease remains valid. Router identity/policy failures, changed
-host protection and lease expiry degrade networking and close host relays.
+confirmed, unchanged lease remains valid. Router identity failures, unsuccessful
+policy or host-protection updates and lease expiry degrade networking and
+close host relays.
 `lab_inspect.network` retains stage, cause, budget, lock/execution time, lease deadline
 and router identity. `network_recover` validates and restores declared egress/entries.
 `service_observe` exposes a bounded recent window of host pressure, controller
 quota/throttling and call wait/execution times. Faults retain a before/after window
 as an artifact without extending VM occupancy. Missing and unsupported metrics
 remain explicit; use concurrent evidence before attributing a fault to CPU load.
-`network_set(internet=false)` retains LAN and published access and revokes public
-connection state. The same tool can change DHCP, upstream DNS and node address
-registrations; adjust guest addresses/routes/firewalls through commands and renew
-leases as needed. A lab's LAN subnet stays fixed. `node_network_link` controls its
+`network_set` also has independent DHCP and node registration options. Adjust
+guest addresses, routes and firewalls through commands and renew leases as needed. A lab's LAN subnet stays fixed. `node_network_link` controls its
 first NIC's cable. Media omitted from node requests is disabled.
 
 Clones default to `GUI/AutoresizeGuest=false`; `node_display(auto_resize=…)` changes

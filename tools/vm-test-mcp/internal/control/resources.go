@@ -138,7 +138,12 @@ func (s *Server) collection(name string, a CollectionRequest) (any, error) {
 			if err = json.Unmarshal(e.body, &t); err != nil {
 				return nil, err
 			}
-			view = map[string]any{"id": t.ID, "kind": t.Kind, "execution_id": t.TaskID, "state": t.State, "bytes": t.Bytes}
+			if active := s.transfers[t.ID]; active != nil {
+				t.Bytes = active.Bytes
+			} else if err = s.db.QueryRowContext(s.ctx, "SELECT COALESCE(SUM(expected_size),0) FROM transfer_objects WHERE transfer_id=? AND body IS NOT NULL", t.ID).Scan(&t.Bytes); err != nil {
+				return nil, err
+			}
+			view = s.uploadSummary(&t)
 		} else if err = json.Unmarshal(e.body, &view); err != nil {
 			return nil, err
 		}

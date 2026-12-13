@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hellodword/agents-misc/vm-test-mcp/internal/config"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
@@ -120,14 +121,44 @@ func TestCacheAdmissionRollbackKeepsVerifiedInput(t *testing.T) {
 		t.Fatal("duplicate admission")
 	}
 }
+func TestUnboundExpiryMatchesReclamation(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Storage.UploadIdle = config.Duration(17 * time.Minute)
+	s, err := New(cfg, &fakeBackend{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, url := fileUpload(t, s, "disposable data")
+	v := readUpload(t, s, id)
+	retention := v["retention"].(uploadRetention)
+	if !retention.CanDelete || retention.DeleteWith != "upload_delete" || retention.EligibleAt == nil || !retention.EligibleAt.Before(v["expires"].(time.Time)) {
+		t.Fatal(retention)
+	}
+	if err := s.reclaim(retention.EligibleAt.Add(-time.Nanosecond), false); err != nil {
+		t.Fatal(err)
+	}
+	transferHTTP(t, s, "GET", url+"/blob", "", 200)
+	if err := s.reclaim(*retention.EligibleAt, false); err != nil {
+		t.Fatal(err)
+	}
+	transferHTTP(t, s, "GET", url+"/blob", "", 404)
+}
+
 func TestQueuedInputsReuseAndRetention(t *testing.T) {
 	s, f := testServer(t)
 	active := createLab(t, s, "occupied")
 	id, url := fileUpload(t, s, "complete original")
 	op := successful(t, s, "lab_create", LabRequest{RequestID: "queued-input", Nodes: []NodeRequest{{Name: "one", Template: "windows"}}, UploadIDs: []string{id}})
 	labID := op.TaskID
-	if readUpload(t, s, id)["execution_id"] != labID {
-		t.Fatal("admission did not bind input")
+	bound := readUpload(t, s, id)
+	retention := bound["retention"].(uploadRetention)
+	if bound["execution_id"] != labID || retention.CanDelete || retention.EligibleAt != nil || retention.DeleteWith != "execution_delete" {
+		t.Fatal("queued execution does not protect its input", retention)
+	}
+	protected := operation(t, s, "upload_delete", UploadDeleteRequest{Change: Change{"protected-input"}, TransferGetRequest: TransferGetRequest{id}})
+	if e := protected.Error; e == nil || e.Code != "protected" || e.Details["execution_id"] != labID || e.Details["retention"].(map[string]any)["can_delete"] != false || e.NextAction == "" {
+		t.Fatal("missing owner and recovery guidance", protected)
 	}
 	// A repeated immutable PUT is still a writer that cleanup must settle.
 	rd, wr := io.Pipe()
@@ -152,8 +183,22 @@ func TestQueuedInputsReuseAndRetention(t *testing.T) {
 	if got := transferHTTP(t, s, "GET", url+"/blob", "", 200); got != "complete original" {
 		t.Fatal(got)
 	}
-	if readUpload(t, s, id)["state"] != "retained" {
-		t.Fatal("input category did not follow cleanup")
+	view := readUpload(t, s, id)
+	retention = view["retention"].(uploadRetention)
+	s.mu.Lock()
+	owner, _ := s.task(labID)
+	expectedExpiry := owner.Ended.Add(time.Duration(s.cfg.Storage.FailureDays) * 24 * time.Hour)
+	s.mu.Unlock()
+	if view["state"] != "retained" || !retention.CanDelete || !retention.PressureReclaimable || retention.EligibleAt == nil || !retention.EligibleAt.Equal(expectedExpiry) {
+		t.Fatal("cancelled input did not follow failure retention", retention)
+	}
+	list, err := s.Call(t.Context(), "upload_list", wire.JSON(CollectionRequest{LabID: labID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := list.(map[string]any)["items"].([]any)[0].(map[string]any)
+	if item["bytes"] != int64(len("complete original")) || item["retention"].(uploadRetention).DeleteWith != "execution_delete" || item["url"] != nil {
+		t.Fatal(item)
 	}
 	f.mu.Lock()
 	created, deleted := len(f.created), len(f.deleted)
@@ -284,6 +329,60 @@ func TestUploadInventorySQLCursorSurvivesDeletion(t *testing.T) {
 	}
 	if len(page.(map[string]any)["items"].([]any)) != 2 {
 		t.Fatal("cursor depended on previous rows")
+	}
+}
+
+func TestInputPressureRequiresSettledOwnership(t *testing.T) {
+	cfg := testConfig(t)
+	s, err := New(cfg, &fakeBackend{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.cfg.Storage.InputBytes = 12
+	s.cfg.Storage.MaxUploadBytes = 8
+	id, url := fileUpload(t, s, "12345678")
+	second, next := newUpload(t, s, "file")
+	hash := sha256.Sum256([]byte("abcde"))
+	manifest := wire.UploadManifest{UploadID: second, Objects: []wire.UploadObject{{Name: "blob", Size: 5, SHA256: hex.EncodeToString(hash[:])}}}
+	owner := newTask("lab", 60)
+	owner.State, owner.Conclusion, owner.Cleanup, owner.Ended = "finished", "passed", "complete", new(time.Now().UTC())
+	s.mu.Lock()
+	input := s.transfers[id]
+	input.TaskID = owner.ID
+	s.completeTransfers(owner.ID)
+	s.mu.Unlock()
+	// A missing owner and a blocked handoff both protect durable inputs.
+	for _, state := range []string{"missing", "blocked"} {
+		if state != "missing" {
+			owner.lab().Evidence.State = state
+			s.save(owner)
+		}
+		if r := readUpload(t, s, id)["retention"].(uploadRetention); r.CanDelete || r.PressureReclaimable || r.EligibleAt != nil {
+			t.Fatal(state, r)
+		}
+		transferHTTP(t, s, "PUT", next+"/manifest", string(wire.JSON(manifest)), 409)
+		if got := transferHTTP(t, s, "GET", url+"/blob", "", 200); got != "12345678" {
+			t.Fatal(state, got)
+		}
+	}
+	changed := WaitRequest{Targets: []WaitTarget{{Kind: "upload", ID: id, Condition: "changed", SeenRevision: readUpload(t, s, id)["revision"].(int64)}}}
+	if snapshot, err := s.wait(t.Context(), changed, 0); err != nil || snapshot.Reason != "timeout" {
+		t.Fatal("upload changed on observation alone", snapshot, err)
+	}
+	owner.lab().Evidence.State = "complete"
+	s.save(owner)
+	if snapshot, err := s.wait(t.Context(), changed, 0); err != nil || snapshot.Reason != "satisfied" || snapshot.Targets[0].Summary.(map[string]any)["retention"].(map[string]any)["can_delete"] != true {
+		t.Fatal("handoff did not wake upload observer", snapshot, err)
+	}
+	retention := readUpload(t, s, id)["retention"].(uploadRetention)
+	expectedExpiry := owner.Ended.Add(time.Duration(cfg.Storage.SuccessDays) * 24 * time.Hour)
+	if !retention.PressureReclaimable || retention.EligibleAt == nil || !retention.EligibleAt.Equal(expectedExpiry) {
+		t.Fatal(retention)
+	}
+	transferHTTP(t, s, "PUT", next+"/manifest", string(wire.JSON(manifest)), 200)
+	if got := readUpload(t, s, id)["bytes"]; got != int64(0) {
+		t.Fatal("pressure kept unused input bytes", got)
 	}
 }
 

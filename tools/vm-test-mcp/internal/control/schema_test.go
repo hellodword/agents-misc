@@ -3,12 +3,16 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type nativeInputBackend struct {
@@ -106,6 +110,10 @@ func TestDiscoveredSchemaAndRuntimeAcceptTheSameBoundaries(t *testing.T) {
 		v     schemaMap
 		valid bool
 	}{
+		{LabRequest{}, schemaMap{"request_id": "fixed", "nodes": []any{}, "egress": "host-real", "internet": false}, true},
+		{LabRequest{}, schemaMap{"request_id": "unknown", "nodes": []any{}, "egress": "custom"}, false},
+		{NetworkRequest{}, schemaMap{"request_id": "switch", "lab_id": wire.ID(), "egress": "host"}, false},
+		{NetworkRequest{}, schemaMap{"request_id": "resolver", "lab_id": wire.ID(), "dns": []string{"1.1.1.1"}}, false},
 		{LabRequest{}, schemaMap{"request_id": "cam-ok", "nodes": []any{schemaMap{"name": "app", "template": "windows", "media": schemaMap{"camera": "front", "audio_input": true}}}}, true},
 		{LabRequest{}, schemaMap{"request_id": "cam-top-rejected", "nodes": []any{schemaMap{"name": "app", "template": "windows", "camera": "front"}}}, false},
 		{LabRequest{}, schemaMap{"request_id": "cam-bad-alias", "nodes": []any{schemaMap{"name": "app", "template": "windows", "media": schemaMap{"camera": "INVALID_ALIAS"}}}}, false},
@@ -146,22 +154,70 @@ func TestSchemaRejectsBytesWithoutEchoingContentOrAllocatingReceipt(t *testing.T
 	}
 }
 
+func TestExecutionLogDiscoveryAndByteWindows(t *testing.T) {
+	s, session := streamableClient(t)
+	ctx := t.Context()
+	var fields map[string]any
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "execution_log" {
+			fields = tool.InputSchema.(map[string]any)["properties"].(map[string]any)
+			break
+		}
+	}
+	lab := createLab(t, s, "log-bytes")
+	if err := s.root.MkdirAll("tasks/"+lab.ID, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.root.Path, "tasks", lab.ID, "task.log"), []byte{0, 0xff, 'X', 0, 'Y'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(args schemaMap, wantError bool) schemaMap {
+		t.Helper()
+		args["execution_id"] = lab.ID
+		out, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "execution_log", Arguments: args})
+		if err != nil || out.IsError != wantError {
+			t.Fatal(out, err)
+		}
+		return out.StructuredContent.(map[string]any)
+	}
+	bad := call(schemaMap{"max_bytes": 2, "lab_id": lab.ID}, true)
+	e := bad["error"].(schemaMap)
+	details := e["details"].(schemaMap)
+	unknown, allowed := details["unknown_fields"].([]any), details["allowed_fields"].([]any)
+	if e["code"] != "invalid_argument" {
+		t.Fatal(e)
+	}
+	for _, field := range []string{"lab_id", "max_bytes"} {
+		if !slices.Contains(unknown, any(field)) || slices.Contains(allowed, any(field)) || fields[field] != nil {
+			t.Fatal("internal or unsupported field exposed", field, details)
+		}
+	}
+	for _, field := range []string{"execution_id", "offset", "limit"} {
+		if fields[field] == nil || !slices.Contains(allowed, any(field)) {
+			t.Fatal("missing correction in discovery or diagnostic", field, details)
+		}
+	}
+	page := call(schemaMap{"offset": 1, "limit": 2}, false)
+	if page["data"] != "/1g=" || page["next_offset"] != float64(3) || page["eof"] != false {
+		t.Fatal(page)
+	}
+	page = call(schemaMap{"offset": page["next_offset"], "limit": 2}, false)
+	if page["data"] != "AFk=" || page["next_offset"] != float64(5) || page["eof"] != true {
+		t.Fatal(page)
+	}
+	page = call(schemaMap{"offset": page["next_offset"], "limit": 2}, false)
+	if page["data"] != "" || page["next_offset"] != float64(5) || page["eof"] != true {
+		t.Fatal(page)
+	}
+}
+
 func TestUnknownFieldsReportAllowedFieldsAndPerToolIdempotencyAndZeroWait(t *testing.T) {
 	s, _ := testServer(t)
-
-	// 1. Unknown field diagnostics name unknown_fields and allowed_fields without allocating receipts.
-	_, err := s.Call(context.Background(), "execution_log", wire.JSON(schemaMap{"execution_id": wire.ID(), "max_bytes": 1024}))
-	e := wire.Safe(err)
-	if e == nil || e.Code != "invalid_argument" {
-		t.Fatal("expected invalid_argument for unknown field, got", err)
-	}
-	unknown, _ := e.Details["unknown_fields"].([]string)
-	allowed, _ := e.Details["allowed_fields"].([]string)
-	if len(unknown) != 1 || unknown[0] != "max_bytes" || len(allowed) != 3 {
-		t.Fatalf("unexpected field details: %+v", e.Details)
-	}
-	_, err = s.Call(context.Background(), "wait", wire.JSON(schemaMap{"targets": []any{schemaMap{"kind": "lab", "id": wire.ID(), "condition": "ready"}}, "timeout": 5}))
-	if e = wire.Safe(err); e == nil || e.Code != "invalid_argument" || e.Details["unknown_fields"] == nil {
+	_, err := s.Call(context.Background(), "wait", wire.JSON(schemaMap{"targets": []any{schemaMap{"kind": "lab", "id": wire.ID(), "condition": "ready"}}, "timeout": 5}))
+	if e := wire.Safe(err); e == nil || e.Code != "invalid_argument" || e.Details["unknown_fields"] == nil {
 		t.Fatalf("wait did not report unknown field: %+v", err)
 	}
 

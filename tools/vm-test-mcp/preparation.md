@@ -213,10 +213,25 @@ output rooted while it is configured. MCP creates a task-owned **1 vCPU / 256 Mi
 EFI VM, attaches the read-only system ISO and a private read-only seed ISO, and
 connects Internal Network LAN plus VirtualBox NAT WAN.
 
+Configure a canonical IPv4 WAN prefix with at least /27 capacity, separate
+from the lab LAN. With the default `10.0.2.0/24`, VirtualBox maps the gateway
+to `10.0.2.2`, NAT DNS to `10.0.2.3` and the router address to `10.0.2.15`.
+The controller enables NAT loopback access for UDP publication replies and the
+real-address resolver. Guest forwarding to these host interfaces is blocked.
+
+The default `egress="host"` relies on the host system resolver and its routing
+policy. If the host returns FakeIP addresses in `198.18.0.0/15`, the host must
+also handle transparent outbound connections to those addresses and enforce
+the final destination policy. For `egress="host-real"`, provide a DNS listener
+on host loopback `127.0.0.1:5300` for UDP and TCP. It should reuse host
+resolution rules and logging while returning real addresses. Only the router
+forwards to that endpoint through the NAT gateway. The selected upstream has
+no public fallback. Test both DNS and application connections from a guest.
+
 The ISO can be checked before preparing Windows/Linux templates. Configure only
 `virtualbox.router.iso`, restart the controller and create a lab with `nodes: []`. Wait for
-`phase: running` and `network.state: ready`, exercise `network_set` for DHCP, upstream
-DNS and public egress, then finish the lab and verify `cleanup.state: complete`.
+`phase: running` and `network.state: ready`, toggle `network_set.internet`, then
+finish the lab and verify `cleanup.state: complete`.
 Client DHCP/DNS traffic, NAT and TCP/UDP publication require a lab with test nodes.
 
 The ISO reads its squashfs store on demand and uses tmpfs for writable state; its
@@ -226,11 +241,11 @@ before VM deletion; the administrator's boot ISO is never deleted. No permanent
 router password or SSH service is needed. Static builds do not prove the 256 MiB
 runtime target.
 
-Live operation still supports changing public egress, DHCP, public upstream DNS and
-registered node IPv4 addresses using `network_set`. The LAN subnet is fixed for the
-lab. DHCP/DNS reservations and endpoint forwarding are regenerated; change guest
-addresses/routes/DNS/firewalls with ordinary privileged guest commands and renew
-leases as needed. Disabling DHCP does not erase an existing guest address.
+The LAN subnet and `egress` stay fixed. `network_set.internet` controls ordinary
+public connections and upstream DNS while retaining LAN services and published
+entries. `network_set` also accepts independent DHCP and node address changes.
+Adjust guest addresses, routes, DNS and firewalls with privileged guest commands
+and renew leases as needed. Disabling DHCP does not erase an existing guest address.
 
 Boot and policy failures keep egress/entries closed. Controller-detected restart or
 lease expiry requires `network_recover`, which checks the router, protection and
@@ -460,9 +475,11 @@ transport test suites:
    MACs and disk state; the baseline remains unchanged.
 2. Windows and a Linux Compose app communicate over LAN DNS; the development
    container reaches published TCP and UDP services; disallowed sources cannot.
-3. Public IPv4 works while host, metadata and protected ranges are blocked. Egress
-   disable terminates public flows while retaining LAN/entries. Router and controller
-   heartbeat failures close networking; explicit recovery restores declared state.
+3. In separate `host` and `host-real` labs, confirm DNS answers, host routing and
+   application connections. Check TCP/UDP 53 redirection and rejection of direct
+   host, metadata and protected destinations. Disable public access and confirm
+   that public flows and upstream DNS stop while LAN and published entries work.
+   Verify lease expiry closes WAN access and explicit recovery restores the policy.
 4. CLI commands work without desktop login. Requested GUI login/unlock, native
    input, screenshots, concurrent commands, ordered UTF-8 stdin, EOF, descendant
    cleanup and each explicitly enabled media device work. Verify actual guest

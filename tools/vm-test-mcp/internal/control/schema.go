@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/hellodword/agents-misc/vm-test-mcp/internal/network"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
@@ -30,7 +31,7 @@ func constrainSchema(t reflect.Type, schema schemaMap) {
 	enum := func(name string, values ...string) { field(name, schemaMap{"enum": values}) }
 	for name := range p {
 		if name == "request_id" {
-			field(name, schemaMap{"pattern": requestPattern.String(), "description": "Stable per-tool idempotency key. Reuse unchanged arguments on the same tool until its receipt is reconciled; changed parameters require a new key."})
+			field(name, schemaMap{"pattern": requestPattern.String(), "description": "Stable per-tool idempotency key. Reuse identical business arguments to reconcile the receipt. wait_seconds may change. New business parameters require a fresh key."})
 		} else if strings.HasSuffix(name, "_id") {
 			field(name, schemaMap{"pattern": wire.IDPattern.String()})
 		}
@@ -173,7 +174,12 @@ func constrainSchema(t reflect.Type, schema schemaMap) {
 		schema["else"] = schemaMap{"not": schemaMap{"required": []string{"camera"}}}
 	case reflect.TypeFor[CaptureRequest]():
 		enum("kind", "video", "nic", "metrics")
+	case reflect.TypeFor[NetworkRequest]():
+		field("internet", schemaMap{"description": "Allow public IPv4 TCP/UDP and upstream DNS. LAN, DHCP, local DNS and published endpoints remain available when false."})
 	case reflect.TypeFor[LabRequest]():
+		enum("egress", network.Host, network.HostReal)
+		field("egress", schemaMap{"default": network.Host, "description": "Fixed for this lab. host uses VirtualBox NAT DNS and host policy including FakeIP. host-real uses the host real-address resolver on loopback port 5300 for applications requiring public IPs."})
+		field("internet", schemaMap{"default": true, "description": "Allow public IPv4 TCP/UDP and upstream DNS from boot. Toggle later via network_set."})
 		field("upload_ids", schemaMap{"maxItems": 256, "uniqueItems": true, "items": schemaMap{"type": "string", "pattern": wire.IDPattern.String()}})
 		field("nodes", schemaMap{"maxItems": 64, "description": "0..64 independent nodes; [] creates a router-only lab. Effective resource limits are in service_get."})
 		rangeOf("timeout_seconds", 0, 86400)

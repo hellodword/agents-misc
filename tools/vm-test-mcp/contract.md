@@ -107,12 +107,28 @@ dispatch; `wait.targets` describes the business outcome. Creation waits for lab
 readiness or for Nix execution, evidence handoff and cleanup. `command_start`
 defaults to `mode="finite"`, waiting for exit, process-group termination and
 output retention. Explicit `service` or `interactive` mode waits for a confirmed
-start. Finish/cancel/cleanup waits for resource release or a new actionable fault.
+start. Check application readiness with a separate probe. Finish/cancel/cleanup
+waits for resource release or a new actionable fault.
 `command_input` waits for durable guest delivery. Power operations wait for the
 requested power state; start/reboot/reset/resume also wait for guest readiness by
 default. Reboot/reset require a new boot identity. `wait_until="power_state"`
 selects the narrower power observation. A later power operation supersedes an
 earlier pending one. Other mutations wait for their durable receipt to resolve.
+
+For `command_start`, follow the dispatch receipt first.
+
+- `pending` reserves `operation.target_id` before a command is observable.
+  Repeat `command_start` with the original `request_id` and business parameters,
+  adjusting only `wait_seconds`, to observe both dispatch and the command.
+  Alternatively, pass `wait.continue` as `targets` to `wait`. An operation target
+  waits only for dispatch. Read its receipt in the target summary or via
+  `operation_get`, then follow the command separately.
+- `succeeded` supplies `operation.result.id` for `command_get`, `command_read`,
+  `command_input`, `command_cancel` and `wait`. Wait for command `complete`
+  in finite mode or `started` in service and interactive modes.
+- `failed` supplies the dispatch error. For `uncertain`, inspect the original
+  receipt and reconcile its reserved target against `command_list` and observed
+  command state before any new side effect.
 
 Each call observes for at most **600 seconds** by default (`wait_seconds` in `0..600` on `lab_create`, `nix_job_create`, `command_start` and `wait`), including dispatch time. `wait_seconds: 0` returns immediately after durable admission or a single target snapshot with populated `continue` cursors. Early
 completion returns immediately. Expiry returns `wait.reason="timeout"` and current
@@ -132,6 +148,9 @@ Ordinary revisions ignore transport heartbeats, healthy sampling and byte growth
 explicit `output` waits use byte `offset` and, for commands, `stream`. A missing
 target returns `unavailable` and is excluded from `continue`; other targets remain
 observable. State changes and their revisions commit in the same transaction.
+Upload `changed` tracks the binding and state, then the owning execution's
+terminal revisions so cleanup and evidence handoff can wake observers.
+Lab revisions track confirmed network policy changes independently of renewals.
 
 HTTP disconnect, tool timeout and MCP cancellation stop only that observation.
 Accepted dispatch and execution belong to the service. Use `command_cancel`,
@@ -152,18 +171,18 @@ host executable, directory, VM UUID or raw backend option.
 | `service_get`                                       | No parameters; protocol, build, backend availability, admission, active execution and effective limits                                                                                                        |
 | `template_list`                                     | Optional alias `cursor`, `limit` (50 default, 200 maximum); sorted template resources, media/camera aliases and configured fingerprint                                                                        |
 | `service_observe`                                   | Optional `seconds` (1..240, default 30); bounded host/controller samples and call timings                                                                                                                     |
-| `lab_create`                                        | `nodes`, optional ready `upload_ids`, `lan`, `dhcp`, `dns`, `internet`, `timeout_seconds`, `wait_seconds` (`0..600`); queued lab, waits for readiness                                                         |
+| `lab_create`                                        | `nodes`, optional ready `upload_ids`, `lan`, `dhcp`, `egress` (`host` or `host-real`), `internet`, `timeout_seconds`, `wait_seconds` (`0..600`); queued lab, waits for readiness                              |
 | `nix_job_create`                                    | Ready `upload_id`, optional `timeout_seconds`, `wait_seconds` (`0..600`); derivation/system come from its manifest, waits for result, resource release and evidence                                           |
 | `lab_list`, `nix_job_list`                          | Optional sequence `cursor`, `limit`, `phase` (`active` default, `all`, `queued`, `preparing`, `running`, `ended`)                                                                                             |
-| `lab_get`, `lab_inspect`                            | `lab_id`; compact summary or node inventory, network and resource ledger                                                                                                                                      |
+| `lab_get`, `lab_inspect`                            | `lab_id`; compact summary or node inventory, fixed `egress`, `internet`, network state and resource ledger                                                                                                    |
 | `nix_job_get`                                       | `execution_id`; result, resources, evidence and observed worker execution                                                                                                                                     |
 | `lab_finish`                                        | `lab_id`, `conclusion`, `summary`; record the caller's conclusion and await cleanup                                                                                                                           |
 | `lab_cancel`, `lab_cleanup`                         | `lab_id`; cancel or retry cleanup and await resource release                                                                                                                                                  |
 | `nix_job_cancel`                                    | `execution_id`; cancel and await resource release                                                                                                                                                             |
 | `execution_recover`                                 | `execution_id`, `scope` (`resources` or `evidence`); recover the original lab or Nix job and await that boundary                                                                                              |
 | `lab_extend`, `nix_job_extend`                      | `lab_id` or `execution_id`, positive `seconds`, `reason` (1..1024 bytes)                                                                                                                                      |
-| `execution_delete`                                  | `execution_id`; delete a cleaned execution and unpinned detail; independent pins/receipts remain                                                                                                              |
-| `execution_events`, `execution_log`                 | `execution_id`; event `cursor`/`limit` or byte `offset`/`limit` (maximum `65536` bytes)                                                                                                                       |
+| `execution_delete`                                  | `execution_id`; delete the settled summary, all bound inputs and unpinned details. Pins and live receipts remain.                                                                                             |
+| `execution_events`, `execution_log`                 | `execution_id`; event `cursor`/`limit` or byte `offset`/`limit` (maximum `65536` bytes). Logs return base64 `data`, `next_offset` and `eof`.                                                                  |
 | `operation_get`                                     | `operation_id`; compact durable receipt                                                                                                                                                                       |
 | `wait`                                              | `targets`, optional `wait_seconds` (`0..600`); business observation described above                                                                                                                           |
 | `node_get`                                          | `node_id`; power, expected transition, preparation, health and capabilities                                                                                                                                   |
@@ -177,14 +196,14 @@ host executable, directory, VM UUID or raw backend option.
 | `command_input_read`                                | `command_id`, optional `sequence`, byte `offset`, `byte_limit`; bounded retained stdin                                                                                                                        |
 | `command_cancel`                                    | `command_id`; cancel the supervised process group and await completion                                                                                                                                        |
 | `upload_create`                                     | `kind` (`file`/`cache`); independent input and scoped manifest/object upload URL                                                                                                                              |
-| `upload_get`, `upload_delete`                       | `upload_id`; fresh capability/status, or delete an unbound upload after writes settle                                                                                                                         |
+| `upload_get`, `upload_delete`                       | `upload_id`; fresh capability, status and retention, or cancel writes and delete an unbound upload                                                                                                            |
 | `upload_list`                                       | Optional `lab_id`, `cursor`, `limit`; upload summaries                                                                                                                                                        |
 | `upload_objects`                                    | `upload_id`, optional object-name `cursor`, `limit`, `missing`; declared sizes/hashes and publication state                                                                                                   |
 | `guest_file_put`                                    | `node_id`, ready `upload_id`, absolute guest `path`; bind to one lab and deliver                                                                                                                              |
 | `guest_file_get`                                    | `node_id`, absolute guest `path`; guest-created tar evidence                                                                                                                                                  |
 | `node_control`                                      | `node_id`, `action` (start/shutdown/reboot/poweroff/pause/resume/reset), optional `wait_until` (`ready` default, `power_state`)                                                                               |
-| `network_set`                                       | `lab_id`, optional `internet`, `dhcp`, `dns`, `nodes: [{node_id, ipv4}]`; policy result and guest refresh requirement                                                                                         |
-| `network_recover`                                   | `lab_id`; explicitly validate router/protection/ports and restore networking                                                                                                                                  |
+| `network_set`                                       | `lab_id`, optional `internet`, `dhcp`, `nodes: [{node_id, ipv4}]`; receipt reports `guest_network_refresh_required`. Read `lab_inspect` for the effective policy                                              |
+| `network_recover`                                   | `lab_id`; validate router, protection and ports, then restore networking. The receipt reports `guest_network_refresh_required`. Read `lab_inspect` for the effective policy                                   |
 | `node_network_link`                                 | `node_id`, `enabled`; connect/disconnect the lab NIC                                                                                                                                                          |
 | `lab_gui_set`                                       | `lab_id`, `max_guest_resolution` (`any`/`auto`); global policy restored during cleanup                                                                                                                        |
 | `endpoint_open`                                     | `node_id`, `protocol` (`tcp`/`udp`), `port`; endpoint ID and allocated host port                                                                                                                              |
@@ -650,19 +669,65 @@ with the original request ID retrieve that receipt. These mappings follow
 [VirtualBox's Guest Control implementation](https://github.com/VirtualBox/virtualbox/blob/main/src/VBox/Frontends/VBoxManage/VBoxManageGuestCtrl.cpp).
 Use `command_start` for durable output, stdin and process-group supervision.
 
+### Lab networking
+
+`lab_create.egress` fixes DNS and outbound address handling for the lab.
+`lab_create.internet` defaults to true. The router starts with ordinary WAN
+access closed and applies host protections, DNS, reservations and a valid
+lease before starting clients. `lab_inspect` shows the declared `egress` and
+`internet` alongside the observed `network.state` and lease. During a change,
+`pending` identifies the new declaration awaiting router confirmation. A failed
+application keeps the declaration in `degraded` for explicit recovery. Only
+`ready` confirms the new policy. A pending change cannot renew an expired lease.
+
+| Egress           | Router upstream                                           | Visible destination policy                                     |
+| ---------------- | --------------------------------------------------------- | -------------------------------------------------------------- |
+| `host` (default) | VirtualBox NAT DNS at WAN +3, port 53                     | Public IPv4 and host-managed FakeIP TCP/UDP in `198.18.0.0/15` |
+| `host-real`      | NAT gateway at WAN +2, port 5300 to host `127.0.0.1:5300` | Public IPv4 TCP/UDP only                                       |
+
+Host addresses and `protected_cidrs` take priority over both policies.
+The router blocks direct connections to WAN infrastructure, private networks
+and other non-public ranges. Only router DNS uses the selected upstream.
+FakeIP stays classified as non-public. In `host`, the host restores the
+destination and applies its final access and routing rules. In `host-real`,
+the router sees and filters the resolved IP. Connections to shared IPs may
+lack enough information for host routing to identify a specific domain.
+
+The WAN must be a canonical unicast IPv4 prefix of /27 or greater capacity,
+disjoint from the LAN. The router takes WAN +15. dnsmasq uses `no-resolv`
+and a single upstream without a public cache or fallback. Guest DNS to ordinary
+public destinations over TCP/UDP 53 enters this path. LAN DNS services,
+including `NAME.lab.test`, remain local. IPv6 remains LAN-only.
+
+`network_set(internet=false)` stops upstream DNS and ordinary public access,
+revokes ordinary connection state, and preserves LAN, local registrations,
+DHCP and published TCP/UDP entries. Use a new request ID and `internet=true`
+to resume the original policy. A different resolver policy requires a new lab.
+
 Endpoint ports default to 20000–29999; each entry uses a public relay port and
 a loopback NAT port. Up to 128 declared entries and 256 relay connections/UDP peers
-per entry are supported. UDP peer mappings expire after 30 seconds idle. An egress
-lease defaults to 30 seconds (configurable 10–120 seconds) and is refreshed every ten seconds with a 10-second heartbeat budget. `network.state`
+per entry are supported. UDP peer mappings expire after 30 seconds idle.
+Closing an entry withdraws its publication request. A failed release keeps its
+ports reserved in `release_failed`. Recovery leaves it unpublished. Retry
+`endpoint_close` with a new request ID to release the ports.
+
+An egress lease defaults to 30 seconds (configurable 10–120 seconds). The
+controller schedules heartbeats at one third of the lease duration, rounded
+down to whole seconds, with a budget of up to ten seconds. `network.state`
 is `pending`, `ready`, `suspect` or `degraded`; this describes policy observation,
 independently of guest addresses. It includes the conservative `lease_expires`,
 `policy_updated`, router node ID/boot fingerprint, and the last attempt's stage,
 error, total budget, lock wait and execution duration. One heartbeat deadline
-covers both waiting and execution. A timeout or occupied control channel can
+covers both waiting and execution. An ordinary renewal or policy change must
+finish within the previous lease. The router checks that lease in the same
+nftables transaction as the renewal. A timeout or occupied control channel can
 remain `suspect` only while the unchanged, previously confirmed policy lease is
 valid. Existing relays remain open in that window; a subsequent confirmation
-returns to `ready`. Host-protection changes, identity/policy errors and expired
-leases close relays, suspend entries and require explicit recovery (`network_recover`, valid while the lab is `preparing` with an allocated router or `running`). Degradation
+returns to `ready`. If the router identity changes, the controller cannot apply
+a policy or host-protection update, or the lease expires, the controller closes
+relays and suspends entries. Once the router has confirmed its first policy,
+`network_recover` can restore networking during node preparation or while
+the lab is running. Degradation
 and late-observation events retain the trigger and lease/identity evidence.
 Source addresses may be rewritten.
 Explicit recovery verifies router ownership, starts or resumes it when needed,
@@ -746,15 +811,35 @@ A scoped `GET URL/missing?cursor=…` provides the same inventory. Object bodies
 stream outside metadata locks, with four writers per upload and sixteen globally.
 Per-digest serialization prevents duplicate concurrent physical copies. Indexed
 publication updates one object and the remaining count; closure verification runs
-once that count reaches zero. `upload_get` returns `execution_id`, state,
-revision, byte counts, `can_upload` and `uploading`.
+once that count reaches zero.
+
+`upload_get` reports ID, `execution_id` when bound, state, revision, byte
+counts, `can_upload`, `uploading` and a fresh URL whose `expires` covers URL
+access alone. The `retention` object also appears in `upload_list` and upload
+wait summaries.
+
+- `reason` identifies unbound idle time, ongoing writes, deletion, an active
+  or settling execution, retained detail, or an unavailable owner.
+- `eligible_at`, when known, is the normal collection threshold. It uses the
+  configured idle period after last publication or the configured execution
+  detail lifetime after terminal time. `pressure_reclaimable` marks details
+  that can be reclaimed earlier under pressure.
+- `delete_with` names the owning tool. `can_delete` reports its eligibility,
+  `next_action` describes the current step and `delete_impact` explains scope.
+  Recheck current state before deleting. A protected `upload_delete` receipt
+  includes `error.details.upload_id`, `execution_id` and `retention`, plus
+  `error.next_action` for the state at the time of that request.
 
 Ready file inputs bind to one lab through `lab_create.upload_ids` or the first
 `guest_file_put`. They can serve multiple nodes without duplicate retained host
-copies. Nix inputs bind to one job. `upload_delete` applies to unbound uploads and
-waits for active writes to settle. Execution cleanup interrupts outstanding writes
-and confirms settlement; complete lab inputs then follow its evidence lifetime.
-Unbound uploads expire after one idle hour.
+copies. Nix inputs bind to one job and are released after verified import when
+recovery no longer needs them. `upload_delete` cancels active writes to an
+unbound upload, waits for them to settle and releases its reservation.
+`lab_finish` records the conclusion, collects evidence and releases resources.
+Complete lab inputs then follow the execution detail lifetime. After execution,
+resource release and evidence handoff, `execution_delete` removes the summary,
+all remaining bound inputs and unpinned details. Shared content can remain
+available for reuse until unreferenced objects are reclaimed.
 
 File objects are named `blob`. Cache objects are `nix-cache-info`, Nix store hash
 `.narinfo` files and relative `nar/*.nar[.xz|.bz2|.zst]` files. Narinfo is bounded
@@ -808,8 +893,8 @@ execution summaries and idempotency receipts.
 | Data                                                                       | Default retention                               |
 | -------------------------------------------------------------------------- | ----------------------------------------------- |
 | Active execution, unresolved resources and evidence, recovery dependencies | Until resource release and evidence completion  |
-| Successful evidence and detailed diagnostics                               | 1 day after execution terminal time             |
-| Other terminal evidence and detailed diagnostics                           | 7 days after execution terminal time            |
+| Successful execution details and bound lab inputs                          | 1 day after execution terminal time             |
+| Other terminal details and bound lab inputs                                | 7 days after execution terminal time            |
 | Compact execution summary                                                  | 30 days after its terminal time                 |
 | Idempotency receipt                                                        | 30 days after the operation's own terminal time |
 | Worker receipt                                                             | 30 days after handoff and local copy release    |
@@ -842,6 +927,5 @@ executor directories remain accounted and protected. Host Nix-store GC is indepe
 TTL collection physically deletes eligible files and rows in bounded batches,
 including events and receipt payload references, with WAL checkpoints and incremental
 vacuum. Unreferenced bodies and publication remnants have restart/sweep paths.
-`execution_delete` removes a cleaned summary and unpinned details immediately;
-independent pins and unexpired receipts remain readable. Pinning never extends VM
-or execution-slot ownership.
+Independent pins and unexpired receipts remain readable after `execution_delete`.
+Pinning never extends VM or execution-slot ownership.

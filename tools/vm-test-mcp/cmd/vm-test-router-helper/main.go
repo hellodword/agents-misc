@@ -16,6 +16,7 @@ func run() int {
 	}
 	f := flag.NewFlagSet(os.Args[1], flag.ContinueOnError)
 	request := f.String("request", "", "structured configuration file")
+	newLease := f.Bool("new-lease", false, "allow a fresh lease on initial configuration or explicit recovery")
 	if e := f.Parse(os.Args[2:]); e != nil {
 		return 2
 	}
@@ -36,7 +37,7 @@ func run() int {
 		p, err := router.ReadPolicy(*request)
 		e = err
 		if e == nil {
-			e = router.Apply(ctx, p)
+			e = router.Apply(ctx, p, *newLease)
 		}
 	default:
 		return 2

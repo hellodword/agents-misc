@@ -101,6 +101,12 @@ func (s *Server) heartbeatNetwork(parent context.Context, t *Task, r *Runtime) {
 		return
 	}
 	s.mu.Lock()
+	// An explicit mutation owns renewal while it holds the network lock.
+	// A queued heartbeat cannot independently confirm or reject its policy.
+	if a.Stage == "network_lock" && t.lab().Network == "pending" {
+		s.mu.Unlock()
+		return
+	}
 	transient := oneOf(wire.Safe(err).Code, "backend_timeout", "resource_busy")
 	unchanged := a.PolicyHash == "" && a.Stage == "network_lock" || a.PolicyHash != "" && a.PolicyHash == t.lab().NetworkPolicyHash
 	tolerate := transient && unchanged && !t.Terminal() && oneOf(t.lab().Network, "ready", "suspect") && time.Now().Before(t.lab().NetworkLeaseExpires)
@@ -135,6 +141,10 @@ func (s *Server) refreshNetworkContext(parent context.Context, t *Task, r *Runti
 	return s.refreshNetworkAttempt(ctx, t, r, recover, attempt(ctx, "host_protection"))
 }
 
+func (l *LabState) initialNetwork() bool {
+	return l.Network == "pending" && l.NetworkPolicyHash == "" && l.NetworkUpdated.IsZero() && l.NetworkLeaseExpires.IsZero()
+}
+
 func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime, recover bool, a *NetworkAttempt) (err error) {
 	defer func() { s.recordNetworkAttempt(t, a, err) }()
 	a.Stage = "host_protection"
@@ -149,8 +159,19 @@ func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime,
 	h := sha256.Sum256(wire.JSON(policy))
 	a.PolicyHash = hex.EncodeToString(h[:])
 	a.Stage = "lease"
-	if !recover && (copyTask.lab().Network == "degraded" || oneOf(copyTask.lab().Network, "ready", "suspect") && (copyTask.lab().NetworkUpdated.IsZero() || time.Since(copyTask.lab().NetworkUpdated) >= time.Duration(s.cfg.VirtualBox.Network.LeaseSeconds)*time.Second)) {
+	// Only first boot and explicit recovery may start without a live lease.
+	// A pending change retains the previous confirmation and its deadline.
+	previous := copyTask.lab()
+	renewing := !recover && !previous.initialNetwork()
+	if renewing && (previous.Network == "degraded" || previous.NetworkUpdated.IsZero() || !time.Now().Before(previous.NetworkLeaseExpires)) {
 		return wire.Fail("network_lease_expired", "Network lease is unavailable; explicit recovery is required")
+	}
+	if renewing && previous.NetworkLeaseExpires.Before(deadline(ctx)) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, previous.NetworkLeaseExpires)
+		defer cancel()
+		a.Deadline = previous.NetworkLeaseExpires.UTC()
+		a.BudgetMS = max(0, a.Deadline.Sub(a.Started).Milliseconds())
 	}
 	a.Stage = "router_policy"
 	// Use the request's start, not its delayed reply, as the conservative lease
@@ -163,6 +184,9 @@ func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime,
 		}
 	})
 	bootID, err := s.backend.Network(context.WithValue(ctx, networkProgressKey{}, progress), copyTask, protected, recover)
+	if renewing && !time.Now().Before(previous.NetworkLeaseExpires) {
+		return wire.Fail("network_lease_expired", "Confirmed lease expired while applying policy. Explicit recovery is required")
+	}
 	if err != nil {
 		return err
 	}
@@ -176,7 +200,7 @@ func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime,
 	if recover {
 		a.Stage = "endpoint_restore"
 		for _, entry := range copyTask.lab().Endpoints {
-			if entry.State == "closed" {
+			if !entry.publishRequested() {
 				continue
 			}
 			if err = s.openRelay(ctx, t, r, entry); err != nil {
@@ -187,6 +211,13 @@ func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	if !now.Before(leaseEnd) || renewing && !now.Before(previous.NetworkLeaseExpires) {
+		return wire.Fail("network_lease_expired", "Policy update crossed a lease deadline. Explicit recovery is required")
+	}
 	if t.Terminal() || t.lab().Network == "degraded" && !recover {
 		return wire.Fail("network_degraded", "Task or network state changed before policy acknowledgement")
 	}
@@ -195,7 +226,7 @@ func (s *Server) refreshNetworkAttempt(ctx context.Context, t *Task, r *Runtime,
 	t.lab().NetworkLeaseExpires, t.lab().NetworkPolicyHash = leaseEnd, a.PolicyHash
 	if recover {
 		for _, e := range t.lab().Endpoints {
-			if e.State != "closed" {
+			if e.publishRequested() {
 				e.State = "open"
 			}
 		}

@@ -98,9 +98,12 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 	if used+extra <= s.cfg.Storage.InputBytes {
 		return nil
 	}
+	// Releasing VM resources can precede evidence handoff. Every reference
+	// must belong to a settled execution, including after a controller restart.
 	rows, err = s.db.QueryContext(ctx, `SELECT sha256,size FROM input_objects o WHERE NOT EXISTS(
 	 SELECT 1 FROM transfer_objects x JOIN transfers t ON t.id=x.transfer_id
-	 WHERE x.expected_sha256=o.sha256 AND t.state NOT IN ('retained','deleting')) ORDER BY updated,sha256`)
+	 LEFT JOIN executions e ON e.id=t.task_id
+	 WHERE x.expected_sha256=o.sha256 AND (t.state<>'retained' OR COALESCE(e.settled,0)=0)) ORDER BY updated,sha256`)
 	if err != nil {
 		return err
 	}
@@ -126,15 +129,21 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 		return err
 	}
 	for _, c := range candidates {
-		refs, err := s.db.QueryContext(ctx, "SELECT transfer_id,name FROM transfer_objects WHERE expected_sha256=? AND body IS NOT NULL", c.hash)
+		refs, err := s.db.QueryContext(ctx, "SELECT x.transfer_id,x.name,t.task_id FROM transfer_objects x JOIN transfers t ON t.id=x.transfer_id WHERE x.expected_sha256=? AND x.body IS NOT NULL", c.hash)
 		if err != nil {
 			return err
 		}
 		type reference struct{ id, name string }
 		var references []reference
+		protected := false
 		for refs.Next() {
 			var ref reference
-			if err = refs.Scan(&ref.id, &ref.name); err != nil {
+			var owner string
+			if err = refs.Scan(&ref.id, &ref.name, &owner); err != nil {
+				break
+			}
+			if !s.performancePending[owner].IsZero() || s.pendingPurge(owner) != nil {
+				protected = true
 				break
 			}
 			references = append(references, ref)
@@ -145,6 +154,9 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 		refs.Close()
 		if err != nil {
 			return err
+		}
+		if protected {
+			continue
 		}
 		if err = s.db.transaction(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "UPDATE transfer_objects SET body=NULL WHERE expected_sha256=? AND body IS NOT NULL", c.hash); err != nil {

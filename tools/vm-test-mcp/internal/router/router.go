@@ -3,7 +3,6 @@ package router
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -42,7 +41,7 @@ func Init(ctx context.Context, seedFile string) error {
 	if len(s.Password) != 64 || strings.Trim(s.Password, "0123456789abcdef") != "" {
 		return fmt.Errorf("invalid seed credential")
 	}
-	p := network.Policy{LAN: s.LAN, WAN: s.WAN, DNS: []string{"1.1.1.1"}, LeaseSeconds: 30}
+	p := network.Policy{LAN: s.LAN, WAN: s.WAN, Egress: network.Host, LeaseSeconds: 30}
 	if e = p.Validate(); e != nil {
 		return e
 	}
@@ -77,7 +76,7 @@ func Init(ctx context.Context, seedFile string) error {
 	if e = os.MkdirAll("/run/vm-test", 0700); e != nil {
 		return e
 	}
-	if e = Apply(ctx, p); e != nil {
+	if e = Apply(ctx, p, true); e != nil {
 		return e
 	}
 	password := exec.CommandContext(ctx, "chpasswd")
@@ -87,10 +86,26 @@ func Init(ctx context.Context, seedFile string) error {
 	}
 	return os.WriteFile("/run/vm-test/initialized", []byte("ready\n"), 0600)
 }
-func Apply(ctx context.Context, p network.Policy) error {
-	return apply(ctx, p, "/run/vm-test", run, nft)
+
+// conntrack -D also returns status 1 for an empty selection. Verify that
+// no matching flows remain before treating a nonzero result as success.
+func revoke(ctx context.Context, run func(context.Context, string, ...string) error, mark string) error {
+	if err := run(ctx, "conntrack", "-D", "--mark", mark); err != nil {
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+			return err
+		}
+		remaining, listErr := exec.CommandContext(ctx, "conntrack", "-L", "--mark", mark).Output()
+		if listErr != nil || len(bytes.TrimSpace(remaining)) != 0 {
+			return err
+		}
+	}
+	return nil
 }
-func apply(ctx context.Context, p network.Policy, dir string, run func(context.Context, string, ...string) error, nft func(context.Context, string) error) error {
+
+func Apply(ctx context.Context, p network.Policy, newLease bool) error {
+	return apply(ctx, p, newLease, "/run/vm-test", run, nft)
+}
+func apply(ctx context.Context, p network.Policy, newLease bool, dir string, run func(context.Context, string, ...string) error, nft func(context.Context, string) error) error {
 	if e := p.Validate(); e != nil {
 		return e
 	}
@@ -105,21 +120,44 @@ func apply(ctx context.Context, p network.Policy, dir string, run func(context.C
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); e != nil {
 		return e
 	}
-	oldData, _ := os.ReadFile(filepath.Join(dir, "applied.json"))
+	applied := filepath.Join(dir, "applied.json")
+	oldData, err := os.ReadFile(applied)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	data := wire.JSON(p)
-	same := sha256.Sum256(oldData) == sha256.Sum256(data)
-	if same {
+	// A normal renewal consumes the previous live element in the same
+	// transaction. If it expired, nft rejects the entire transaction.
+	const requireLease = "delete element inet vm_test alive { 0.0.0.0/0 }\n"
+	lease := fmt.Sprintf("add element inet vm_test alive { 0.0.0.0/0 timeout %ds }\n", p.LeaseSeconds)
+	if !newLease && bytes.Equal(oldData, data) {
 		if e = run(ctx, "systemctl", "is-active", "--quiet", "vm-test-dnsmasq.service"); e != nil {
 			return e
 		}
-		lease := fmt.Sprintf("flush set inet vm_test alive\nadd element inet vm_test alive { 0.0.0.0/0 timeout %ds }\n", p.LeaseSeconds)
-		return nft(ctx, lease)
+		return nft(ctx, requireLease+lease)
+	}
+	var old network.Policy
+	known := json.Unmarshal(oldData, &old) == nil
+	if !newLease && !known {
+		return fmt.Errorf("unconfirmed policy requires explicit recovery")
+	}
+	// A failed partial update must never look like an applied policy on
+	// retry, including a request to restore the previous configuration.
+	if e = os.Remove(applied); e != nil && !os.IsNotExist(e) {
+		return e
 	}
 	rules, e := p.NFT()
 	if e != nil {
 		return e
 	}
-	if e = nft(ctx, rules); e != nil {
+	stage, activate := rules, lease
+	if !newLease {
+		// Close WAN while changing policy but leave its original expiring
+		// lease intact. Commit the replacement only within that lifetime.
+		stage = "insert rule inet vm_test input iifname wan drop\ninsert rule inet vm_test output oifname wan drop\ninsert rule inet vm_test forward drop\n"
+		activate = requireLease + rules + lease
+	}
+	if e = nft(ctx, stage); e != nil {
 		return e
 	}
 	lan := netip.MustParsePrefix(p.LAN)
@@ -130,30 +168,40 @@ func apply(ctx context.Context, p network.Policy, dir string, run func(context.C
 			return e
 		}
 	}
-	var old network.Policy
-	_ = json.Unmarshal(oldData, &old)
-	if old.Internet && !p.Internet {
-		_ = run(ctx, "conntrack", "-D", "--mark", "0")
+	if !known || old.Internet && !p.Internet {
+		if e = revoke(ctx, run, "0"); e != nil {
+			return e
+		}
 	}
-	if !bytes.Equal(wire.JSON(old.Entries), wire.JSON(p.Entries)) {
-		_ = run(ctx, "conntrack", "-D", "--mark", "1")
+	if !known || !bytes.Equal(wire.JSON(old.Entries), wire.JSON(p.Entries)) {
+		if e = revoke(ctx, run, "1"); e != nil {
+			return e
+		}
 	}
 	dns, e := p.DNSMasq()
 	if e != nil {
 		return e
 	}
 	existing, _ := os.ReadFile(filepath.Join(dir, "dnsmasq.conf"))
-	if !bytes.Equal(existing, []byte(dns)) {
+	if !known || !bytes.Equal(existing, []byte(dns)) {
 		if e = replace(filepath.Join(dir, "dnsmasq.conf"), []byte(dns)); e != nil {
 			return e
 		}
 		if e = run(ctx, "systemctl", "restart", "vm-test-dnsmasq.service"); e != nil {
 			return e
 		}
-	} else if e = run(ctx, "systemctl", "is-active", "--quiet", "vm-test-dnsmasq.service"); e != nil {
+	}
+	if e = run(ctx, "systemctl", "is-active", "--quiet", "vm-test-dnsmasq.service"); e != nil {
 		return e
 	}
-	return replace(filepath.Join(dir, "applied.json"), data)
+	if e = replace(applied, data); e != nil {
+		return e
+	}
+	if e = nft(ctx, activate); e != nil {
+		_ = os.Remove(applied)
+		return e
+	}
+	return nil
 }
 func replace(file string, data []byte) error {
 	tmp := filepath.Join(filepath.Dir(file), "."+wire.ID())

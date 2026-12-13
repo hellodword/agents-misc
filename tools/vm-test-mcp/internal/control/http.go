@@ -16,11 +16,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const ServerInstructions = "VM Test MCP manages disposable VirtualBox labs (lab_*) and sandboxed host-KVM NixOS tests (nix_job_*) on a shared FIFO scheduler; HTTP disconnect or tool timeout ends only that observation without cancelling accepted work. " +
+const ServerInstructions = "VM Test MCP manages disposable VirtualBox labs (lab_*) and sandboxed host-KVM NixOS tests (nix_job_*) on a shared FIFO scheduler; HTTP disconnect, timeout or MCP cancellation ends only that observation. Use a business cancellation tool to stop accepted work. " +
 	"Authenticate /mcp requests with the configured Bearer token; /files/ transfers use scoped capability URLs without Bearer headers. " +
 	"Every mutating tool scopes idempotency by (tool, request_id): reuse identical business arguments when retrying an uncertain call on that tool, and generate a fresh request_id whenever business parameters change (wait_seconds does not affect idempotency). " +
 	"Executions use execution_id across nix_job_get, nix_job_cancel, nix_job_extend, execution_log, execution_events, evidence_list, execution_recover and execution_delete (lab tools address their lab via lab_id). " +
 	"lab_create, nix_job_create, command_start and wait accept optional wait_seconds (0..600, default 600): pass 0 to return immediately after admission or a single snapshot with wait.continue cursors, and pass wait.continue to wait when reason is timeout. " +
+	"command_start reserves operation.target_id. While pending, repeat the original request with adjusted wait_seconds or pass wait.continue as targets to wait. After success use operation.result.id for the command. Finite waits for complete, service/interactive for started. Check application readiness separately. If uncertain, reconcile the receipt, target and command before retrying. " +
+	"lab_create fixes egress (host by default, host-real for public IP requirements). network_set toggles internet. upload_get distinguishes URL expiry from retention. Use upload_delete for unbound uploads, execution_delete for settled executions and all bound inputs. " +
 	"Confirm resources.state is released or unallocated before starting the next batch; track evidence.state separately and use execution_recover(scope=\"resources\"|\"evidence\") after resolving a recorded manual_intervention blocker."
 
 func (s *Server) Handler() http.Handler {
