@@ -11,9 +11,9 @@ Prepare a plan that lets an executor make useful decisions as evidence changes. 
 
 Inspect enough of the repository to ground the approach and identify material unknowns. Make the plan self-contained for a later executor, with these elements at a level of detail proportionate to the task:
 
-- **Goal and completion evidence:** requested user outcome, scope, exclusions, and observable evidence that would establish completion. Separate required results from preferred implementation choices.
+- **Goal and completion evidence:** requested outcome, scope, exclusions, and observable signs of success. Identify checks explicitly required by the user or project. Leave other validation methods adaptable.
 - **Authorization and hard boundaries:** permission already granted, protected data or contracts, external actions needing approval, and applicable project constraints. Do not turn every current assumption into a hard constraint.
-- **Current approach and milestones:** concrete next steps, later milestone outcomes, relevant entrypoints and validation commands, and important unknowns. For unresolved technical questions, include an investigation and decision criteria rather than pretending the answer is known.
+- **Current approach and milestones:** group work by coherent outcomes and dependencies. Give concrete entrypoints, useful validation options, and decision criteria for unresolved technical questions.
 - **Adjustment and blocking policy:** what the executor may change autonomously, which decisions need user input, and how to proceed when the current approach fails.
 - **Resumable status:** completed work with evidence, material discoveries, approaches ruled out and why, unresolved issues, and the next useful action. Keep this concise enough to update during execution.
 
@@ -21,7 +21,8 @@ Return plan text by default. Save it when the user requests persistence or an ex
 
 ## Rules for execution under the plan
 
-- Adapt implementation details, tools, and ordering when evidence supports a better route within authorization. Update the plan and record material reasons. Preserve the meaning of the goal and its completion criteria; weakening those needs user agreement.
+- Adapt implementation, tools, ordering, and optional checks within authorization. Record material reasons. Preserve required outcomes, protections, and explicit gates. Weakening those needs user agreement.
+- Use targeted feedback as needed during implementation and batch expensive validation of the integrated result. Reuse evidence across steps and agents while its inputs and assumptions still hold. Recheck affected boundaries after relevant changes.
 - Treat missing development tools as ordinary environment work. Use the project development shell. Continue independent authorized work while a particular decision or external dependency is blocked.
 - When attempts produce no new information, revisit the hypothesis, reduce to a focused experiment, or choose another approach. Avoid repeated retries and accumulating workarounds that do not advance the outcome. There is no universal failure-count gate; obey any executor-specific lifecycle rules.
 - Evaluate a workaround by demonstrated behavior, compatibility, and maintenance cost. Keep a justified solution and record remaining trade-offs. For rejected approaches, preserve conclusions and references to evidence needed for reproduction or recovery.

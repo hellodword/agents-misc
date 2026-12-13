@@ -27,7 +27,8 @@ Make reversible implementation choices autonomously after inspecting the codebas
 ## Engineering discipline
 
 - Verify contracts, authoritative configuration, and changeable external facts (package names, versions, CLI flags, action majors, advisories) through official documentation, lockfiles, registries, or local tool output rather than memory.
-- Validate touched boundaries from focused checks to broader project gates. Attribute failures to introduced changes, pre-existing defects, or environment limits with concrete evidence.
+- Choose evidence proportionate to the changed behavior, risk, and existing coverage. Direct inspection, a one-off experiment, or existing results can suffice. Run required project and task checks. Attribute failures to introduced changes, pre-existing defects, or environment limits with concrete evidence.
+- Keep task permissions and editing limits in the execution instructions. Reserve lasting checks for behavior, contracts, and concrete failure risks.
 - **Architectural stop-loss:** When resource limits (memory, timeouts, concurrency), exclusion lists, or local workarounds are adjusted repeatedly across recent changes or within the task while cross-boundary failures continue, stop stacking local tweaks. Trace the end-to-end build graph, runtime telemetry, and component contracts to verify ownership boundaries before making further edits.
 
 ## Writing and content
@@ -41,7 +42,8 @@ Make reversible implementation choices autonomously after inspecting the codebas
 
 - Never expose or commit secrets, credentials, private keys, real user data, or machine-private state. Keep local runtime state and temporary review captures out of commits; synthetic fixtures, visual baselines, and required generated sources may be tracked after verifying they contain no sensitive data.
 - Destructive real-data work, breaking external or durable contracts, weakening authentication or authorization, adding dependencies with incompatible license obligations, publishing, deploying, pushing, releasing, or creating external resources requires explicit authorization for that exact operation (plus a verified recovery path for real data). New CI workflows, additional Nix product outputs, and third-party GitHub Actions follow their routed authorization rules.
-- Never weaken, skip, or delete assertions merely to hide failures. Never mutate host or global state (`curl|sh` installers, host package managers, global installs) by default. Preserve tracked `.vscode/**` and `.devcontainer/**` configuration when relevant without adding unrequested machine-local editor or container files. Preserve unrelated user changes in the working tree.
+- Never weaken, skip, or delete assertions merely to hide failures. When test maintenance is in scope, you may independently replace or remove obsolete checks while preserving real coverage. Respect narrower task restrictions.
+- Never mutate host or global state (`curl|sh` installers, host package managers, global installs) by default. Preserve tracked `.vscode/**` and `.devcontainer/**` configuration when relevant without adding unrequested machine-local editor or container files. Preserve unrelated user changes in the working tree.
 - Treat dependency lockfiles (`Cargo.lock`, `flake.lock`, `package-lock.json`, and equivalents) as tool-generated data: update them exclusively through the repository's documented command or declared dependency tool, never via text editors, patches, or ad hoc scripts. If the declared command fails or is unavailable, diagnose or report the blocker; manual content edits are permitted only when an explicit project contract or official documentation published by the dependency-tool maintainer requires that exact operation for that lockfile.
 - Task authorization includes ordinary reversible implementation, tests, documentation, project dev-shell tools, and necessary adaptations to existing CI. Reuse granted authorization within its stated scope without asking again.
 - Create local commits only when the user requests it (which applies across follow-up turns and plans in the same session unless narrowed), the task enables auto-commit, an approved execution plan defines commit checkpoints, or project policy directly enables it. Stage explicit task file paths only (`git add -- <file>...`); never use `git add .`, `-A`, `--all`, or `-f`.
@@ -55,4 +57,4 @@ Make reversible implementation choices autonomously after inspecting the codebas
 
 ## Final report
 
-Summarize changed files and user-visible behavior, validation commands and outcomes, known limitations or unverified boundaries, and commit status (including exact uncommitted `git add -N` paths when present).
+Summarize changed files and user-visible behavior, the evidence supporting the result (including commands and outcomes where run), known limitations or unverified boundaries, and commit status (including exact uncommitted `git add -N` paths when present).
