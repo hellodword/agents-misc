@@ -4,8 +4,9 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
-import tomllib
 import unittest
+from collections import Counter
+from itertools import combinations_with_replacement
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,11 +25,14 @@ from codex_config_atlas.schema_diff import build_schema_diff
 from codex_config_atlas.schema_normalize import normalize_schema
 from codex_config_atlas.toml_example import generate_example_toml
 from codex_config_atlas.toml_generate import generate_toml
+from codex_config_atlas.upstream import (
+    SchemaCompatibilityError,
+    validate_registry_example,
+)
 
 TOOL_ROOT = Path(__file__).parents[1]
 SCHEMAS = TOOL_ROOT / "schemas"
 STATIC = TOOL_ROOT / "web"
-MIN_VERSION = "0.129.0"
 
 
 def tree_digest(root: Path) -> tuple[list[str], str]:
@@ -46,13 +50,14 @@ def tree_digest(root: Path) -> tuple[list[str], str]:
 class HistoricalGenerationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        raw_manifest = load_manifest(SCHEMAS, min_version=MIN_VERSION)
+        raw_manifest = load_manifest(SCHEMAS)
+        cls.min_version = raw_manifest["minVersion"]
         cls.current_version = raw_manifest["versions"][-1]["version"]
         cls.manifest = validate_manifest(
             SCHEMAS,
             raw_manifest,
             current_version=cls.current_version,
-            min_version=MIN_VERSION,
+            min_version=cls.min_version,
         )
         cls.entries = list_entries(cls.manifest)
         cls.fields = {
@@ -83,23 +88,19 @@ class HistoricalGenerationTests(unittest.TestCase):
                     tomlkit.parse(first)
 
     def test_every_historical_version_pair_can_be_compared(self) -> None:
-        pair_count = 0
-        for from_index, from_entry in enumerate(self.entries):
-            for to_entry in self.entries[from_index:]:
-                with self.subTest(
-                    from_version=from_entry.version, to_version=to_entry.version
-                ):
-                    payload = build_schema_diff(
-                        from_entry.version,
-                        to_entry.version,
-                        self.fields[from_entry.version],
-                        self.fields[to_entry.version],
-                    )
-                    self.assertEqual(
-                        sum(payload["summary"].values()), len(payload["changes"])
-                    )
-                    pair_count += 1
-        self.assertEqual(pair_count, len(self.entries) * (len(self.entries) + 1) // 2)
+        versions = [entry.version for entry in self.entries]
+        for before, after in combinations_with_replacement(versions, 2):
+            with self.subTest(from_version=before, to_version=after):
+                payload = build_schema_diff(
+                    before, after, self.fields[before], self.fields[after]
+                )
+                self.assertEqual((payload["from"], payload["to"]), (before, after))
+                self.assertEqual(
+                    Counter(payload["summary"]),
+                    Counter(item["category"] for item in payload["changes"]),
+                )
+                if before == after:
+                    self.assertEqual(payload["changes"], [])
 
     def test_every_historical_example_is_opt_in_and_preserves_top_level_fields(self):
         for entry in self.entries:
@@ -109,15 +110,22 @@ class HistoricalGenerationTests(unittest.TestCase):
                 output = generate_example_toml(
                     entry.version, entry.tag, metadata["schemaUrl"], schema
                 )
-                # Codex's root fields are all optional. Merely copying an example
-                # must never opt into a feature, provider, hook, or dummy server.
-                self.assertFalse(schema.get("required"))
-                self.assertEqual(tomllib.loads(output), {})
-                for name in schema["properties"]:
-                    self.assertIn(f"# --- {name} ---", output)
+                validate_registry_example(output, schema, metadata)
                 for field in self.fields[entry.version]:
                     if field["hasDefault"]:
                         self.assertIn(canonical_json_key(field["default"]), output)
+
+    def test_quoted_example_must_match_its_registry_entry(self) -> None:
+        schema = {"properties": {"a.b": {"type": "string"}}}
+        entry = self.entries[-1]
+        metadata = json_load(SCHEMAS / entry.metadata_path)
+        example = generate_example_toml(
+            entry.version, entry.tag, metadata["schemaUrl"], schema
+        )
+        validate_registry_example(example, schema, metadata)
+        for key in ("version", "tag", "schemaUrl"):
+            with self.subTest(key=key), self.assertRaises(SchemaCompatibilityError):
+                validate_registry_example(example, schema, metadata | {key: "other"})
 
     def test_data_and_site_are_reproducible_and_failure_atomic(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -125,12 +133,9 @@ class HistoricalGenerationTests(unittest.TestCase):
             data = root / "data"
             site = root / "site"
 
-            build_data(SCHEMAS, self.current_version, MIN_VERSION, data)
-            for entry in self.entries:
-                example = data / "versions" / entry.version / "example.toml"
-                self.assertEqual(tomllib.loads(example.read_text()), {})
+            build_data(SCHEMAS, self.current_version, self.min_version, data)
             first_data = tree_digest(data)
-            build_data(SCHEMAS, self.current_version, MIN_VERSION, data)
+            build_data(SCHEMAS, self.current_version, self.min_version, data)
             self.assertEqual(tree_digest(data), first_data)
 
             build_site(STATIC, data, site)
@@ -158,7 +163,7 @@ class HistoricalGenerationTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(OSError, "injected data write failure"),
             ):
-                build_data(SCHEMAS, self.current_version, MIN_VERSION, data)
+                build_data(SCHEMAS, self.current_version, self.min_version, data)
             self.assertEqual(tree_digest(data), first_data)
 
             with (

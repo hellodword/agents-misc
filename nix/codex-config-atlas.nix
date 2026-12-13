@@ -94,40 +94,70 @@ let
         cp -R "$TMPDIR/site" "$out"
       '';
 
-  checkConfigAtlasRegistry =
-    pkgs.runCommand "check-codex-config-atlas-registry-${codexVersion}"
-      {
-        nativeBuildInputs = [ codexConfigAtlas ];
-      }
-      ''
-        codex-config-atlas check-registry \
-          --schemas ${schemasSource} \
-          --current-version ${codexVersion} \
-          --min-version ${minVersion}
+  checkConfigAtlasRegistry = codexConfigAtlasRegistry;
 
-        mkdir -p "$out"
-        touch "$out/ok"
-      '';
+  checkPython = pkgs.python3.withPackages (p: [
+    p.packaging
+    p.tomlkit
+  ]);
+
+  checkPublishedData = data: ''
+    PYTHONPATH=${toolSource}/src ${checkPython}/bin/python3 - ${codexConfigAtlasRegistry} ${data} <<'PY'
+    import json
+    import sys
+    from pathlib import Path
+
+    from codex_config_atlas.upstream import validate_registry_example
+
+    registry, data = map(Path, sys.argv[1:])
+    manifest = json.loads((registry / "manifest.json").read_text())
+    index = json.loads((data / "versions.json").read_text())
+    latest = manifest["versions"][-1]["version"]
+    assert index["current"] == latest and index["minVersion"] == manifest["minVersion"], data
+    # The site's version selector uses registry order and defaults to the last entry.
+    for entry, listed in zip(manifest["versions"], index["versions"], strict=True):
+        version = entry["version"]
+        directory = data / "versions" / version
+        metadata = json.loads((registry / entry["metadataPath"]).read_text())
+        schema = json.loads((registry / entry["schemaPath"]).read_text())
+        payload = json.loads((directory / "fields.json").read_text())
+        for item in (listed, payload):
+            for key in ("version", "tag", "schemaUrl"):
+                assert item[key] == metadata[key], (directory, key, item[key])
+        assert listed["current"] is (version == latest), directory
+        paths = {field["path"] for field in payload["fields"]}
+        missing = schema.get("properties", {}).keys() - paths
+        assert not missing, (directory, missing)
+        example = (directory / "example.toml").read_text()
+        validate_registry_example(example, schema, metadata)
+    PY
+  '';
 
   checkConfigAtlasData = pkgs.runCommand "check-codex-config-atlas-data-${codexVersion}" { } ''
-    test -f ${codexConfigAtlasData}/versions.json
-    test -d ${codexConfigAtlasData}/versions
-    for fields in ${codexConfigAtlasData}/versions/*/fields.json; do
-      test -s "$(dirname "$fields")/example.toml"
-    done
+    ${checkPublishedData codexConfigAtlasData}
 
     mkdir -p "$out"
     touch "$out/ok"
   '';
 
   checkConfigAtlasSite = pkgs.runCommand "check-codex-config-atlas-site-${codexVersion}" { } ''
-    test -f ${codexConfigAtlasSite}/index.html
-    test -f ${codexConfigAtlasSite}/diff_helpers.mjs
-    test -f ${codexConfigAtlasSite}/data/versions.json
-    test -d ${codexConfigAtlasSite}/data/versions
-    for fields in ${codexConfigAtlasSite}/data/versions/*/fields.json; do
-      test -s "$(dirname "$fields")/example.toml"
-    done
+    ${checkPublishedData "${codexConfigAtlasSite}/data"}
+    cd ${codexConfigAtlasSite}
+    test -s index.html
+    ${pkgs.nodejs}/bin/node --input-type=module --check < app.js
+    ${pkgs.nodejs}/bin/node --input-type=module <<'JS'
+    import { readFileSync } from "node:fs";
+    import { buildSchemaDiff } from "./diff_helpers.mjs";
+
+    const { versions } = JSON.parse(readFileSync("data/versions.json"));
+    let previous;
+    for (const { version } of versions) {
+      const current = JSON.parse(readFileSync(`data/versions/''${version}/fields.json`));
+      previous ??= current;
+      buildSchemaDiff(previous.version, version, previous.fields, current.fields);
+      previous = current;
+    }
+    JS
 
     mkdir -p "$out"
     touch "$out/ok"
@@ -139,17 +169,13 @@ let
         nativeBuildInputs = [
           pkgs.coreutils
           pkgs.git
-          pkgs.nodejs_24
-          (pkgs.python3.withPackages (pythonPackages: [
-            pythonPackages.packaging
-            pythonPackages.tomlkit
-          ]))
+          pkgs.nodejs
+          checkPython
         ];
       }
       ''
         export PYTHONPATH=${toolSource}/src
         python3 -m unittest discover -s ${toolSource}/tests -p 'test_*.py'
-        node --input-type=module --check < ${toolSource}/web/app.js
         node --test ${toolSource}/tests/test_web_diff.mjs
 
         mkdir -p "$out"

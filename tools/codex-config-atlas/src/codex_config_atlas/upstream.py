@@ -187,6 +187,43 @@ def list_upstream_stable_versions(
     return sorted(discovered, key=parse_version)
 
 
+def validate_registry_example(
+    example: str, schema: dict[str, Any], metadata: dict[str, Any]
+) -> None:
+    """Check the downloadable example against the registry and the site's selector."""
+    if schema.get("required"):
+        raise SchemaCompatibilityError(
+            f"root schema declares required fields {schema['required']!r}, "
+            "breaking the opt-in configuration example contract"
+        )
+    if tomllib.loads(example):
+        raise SchemaCompatibilityError(
+            "example.toml contains uncommented active TOML assignments"
+        )
+
+    header = example.partition("\n# --- ")[0].splitlines()
+    for prefix, key in (
+        ("#:schema ", "schemaUrl"),
+        ("# Version: ", "version"),
+        ("# Tag: ", "tag"),
+    ):
+        if prefix + metadata[key] not in header:
+            raise SchemaCompatibilityError(
+                f"example.toml for {metadata['version']} has missing or incorrect {key}"
+            )
+
+    # web/app.js selects each section by its TOML key, including any quotes.
+    sections = set()
+    for label in re.findall(r"^# --- (.+) ---$", example, re.MULTILINE):
+        (name,) = tomllib.loads(f"{label} = true")
+        sections.add(name)
+    missing = schema.get("properties", {}).keys() - sections
+    if missing:
+        raise SchemaCompatibilityError(
+            f"example.toml for {metadata['version']} is missing sections {sorted(missing)!r}"
+        )
+
+
 def preflight_candidate_version(
     schemas_dir: Path,
     manifest: dict[str, Any],
@@ -203,12 +240,6 @@ def preflight_candidate_version(
     metadata = json_load(schemas_dir / entry.metadata_path)
 
     try:
-        if schema.get("required"):
-            raise SchemaCompatibilityError(
-                f"root schema declares required fields {schema['required']!r}, "
-                "breaking the opt-in configuration example contract"
-            )
-
         fields = normalize_schema(schema)
         for mode in ("default", "reference"):
             forward = generate_toml(
@@ -230,16 +261,7 @@ def preflight_candidate_version(
         example = generate_example_toml(
             version, entry.tag, metadata["schemaUrl"], schema
         )
-        if tomllib.loads(example) != {}:
-            raise SchemaCompatibilityError(
-                "example.toml contains uncommented active TOML assignments"
-            )
-        for prop_name in schema.get("properties", {}):
-            if f"# --- {prop_name} ---" not in example:
-                raise SchemaCompatibilityError(
-                    "example.toml is missing section header for "
-                    f"top-level property {prop_name!r}"
-                )
+        validate_registry_example(example, schema, metadata)
         for field in fields:
             if (
                 field["hasDefault"]

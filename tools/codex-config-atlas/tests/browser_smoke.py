@@ -226,7 +226,9 @@ def smoke(site: Path, screenshots: Path | None) -> None:
             }
             # A held older request must not overwrite a newer selection.
             held = []
-            page.route(f"**/versions/{oldest}/example.toml", held.append)
+            page.route(
+                f"**/versions/{oldest}/example.toml", lambda route: held.append(route)
+            )
             page.reload(wait_until="domcontentloaded")
             expect(page.locator("#example-version")).to_be_visible()
             page.wait_for_function(
