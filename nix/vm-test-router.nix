@@ -12,7 +12,6 @@ let
     pkgs.nftables
     pkgs.conntrack-tools
     pkgs.shadow
-    pkgs.systemd
   ];
   # The locked Guest Additions package also builds out-of-tree video modules.
   # This headless router uses the upstream kernel's vboxguest driver and needs
