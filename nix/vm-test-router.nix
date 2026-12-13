@@ -5,6 +5,15 @@
   routerHelper,
 }:
 let
+  # Guest Control starts a login session with the system profile. The seed
+  # unit and later policy changes must be able to run the same helper tools.
+  routerTools = [
+    pkgs.iproute2
+    pkgs.nftables
+    pkgs.conntrack-tools
+    pkgs.shadow
+    pkgs.systemd
+  ];
   # The locked Guest Additions package also builds out-of-tree video modules.
   # This headless router uses the upstream kernel's vboxguest driver and needs
   # only Guest Control, so reuse its source-built userspace archive directly.
@@ -92,7 +101,7 @@ let
         documentation.enable = false;
         documentation.nixos.enable = false;
         documentation.man.enable = false;
-        environment.systemPackages = [ routerHelper ];
+        environment.systemPackages = [ routerHelper ] ++ routerTools;
         nix.enable = false;
         # VBoxService waits for this misc device. Without the tag, systemd
         # never marks dev-vboxguest.device active even when the driver loaded.
@@ -121,14 +130,7 @@ let
             "systemd-udev-settle.service"
             "nftables.service"
           ];
-          path = [
-            pkgs.util-linux
-            pkgs.iproute2
-            pkgs.nftables
-            pkgs.conntrack-tools
-            pkgs.shadow
-            pkgs.systemd
-          ];
+          path = [ pkgs.util-linux ] ++ routerTools;
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
@@ -143,14 +145,6 @@ let
             umount /run/vm-test-seed
           '';
         };
-        # Guest Control inherits this controlled PATH when invoking the helper.
-        systemd.services.virtualbox.path = [
-          pkgs.iproute2
-          pkgs.nftables
-          pkgs.conntrack-tools
-          pkgs.shadow
-          pkgs.systemd
-        ];
         systemd.services.vm-test-dnsmasq = {
           serviceConfig = {
             Type = "simple";

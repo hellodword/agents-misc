@@ -40,8 +40,13 @@ def main() -> None:
         )
         assert "copytoram" not in first_boot
         listing = run("unsquashfs", "-ll", str(root / "nix-store.squashfs"))
-        for name in ("vm-test-router-helper", "VBoxService", "dnsmasq", "nft"):
+        for name in ("vm-test-router-helper", "VBoxService", "dnsmasq"):
             assert name in listing, f"missing runtime component: {name}"
+        # A tool reachable only by the seed unit also appears in squashfs.
+        # Policy updates run via Guest Control using the login profile.
+        profile = {"PATH": str(pathlib.Path(system) / "sw/bin")}
+        for command in (("ip", "-V"), ("nft", "--version"), ("conntrack", "--version")):
+            subprocess.run(command, env=profile, check=True, capture_output=True)
         config = pathlib.Path(system) / "etc/systemd/system/vm-test-seed.service"
         assert config.is_file(), "missing seed initialization unit"
         service = (
