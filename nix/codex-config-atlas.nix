@@ -143,7 +143,14 @@ let
   checkConfigAtlasSite = pkgs.runCommand "check-codex-config-atlas-site-${codexVersion}" { } ''
     ${checkPublishedData "${codexConfigAtlasSite}/data"}
     cd ${codexConfigAtlasSite}
-    test -s index.html
+    test -s index.html || {
+      if test -e index.html; then
+        echo "$PWD/index.html is empty" >&2
+      else
+        echo "$PWD/index.html is missing" >&2
+      fi
+      exit 1
+    }
     ${pkgs.nodejs}/bin/node --input-type=module --check < app.js
     ${pkgs.nodejs}/bin/node --input-type=module <<'JS'
     import { readFileSync } from "node:fs";
