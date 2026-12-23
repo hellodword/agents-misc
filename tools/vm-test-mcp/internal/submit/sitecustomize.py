@@ -55,99 +55,100 @@ def install(Driver):
         if not owner:
             collected.wait(30)
             return
-        started = time.monotonic()
+        deadline = time.monotonic() + 30
+        deadline_error = "diagnostic collection deadline exceeded"
         results = []
         result_lock = threading.Lock()
         closed = False
         save(collection={"state": "collecting"})
 
-        def record(item):
-            with result_lock:
-                if not closed:
-                    results.append(item)
-
         def run_guest(machine):
-            budget = min(10.0, max(0.1, 30.0 - (time.monotonic() - started)))
+            guest_deadline = min(deadline, time.monotonic() + 10)
             holder = {}
 
             def invoke():
                 try:
+                    budget = guest_deadline - time.monotonic()
+                    if budget <= 0:
+                        raise TimeoutError(deadline_error)
                     holder["result"] = machine.execute(
                         "systemctl --failed --no-pager; journalctl -b -n 150 --no-pager",
-                        timeout=datetime.timedelta(seconds=min(10.0, budget)),
+                        timeout=datetime.timedelta(seconds=budget),
                     )
                 except BaseException as exc:
                     holder["error"] = exc
 
             worker = threading.Thread(target=invoke, daemon=True)
             worker.start()
-            worker.join(budget)
+            worker.join(max(0, guest_deadline - time.monotonic()))
             if worker.is_alive():
                 raise TimeoutError("guest diagnostic command timed out")
             if "error" in holder:
                 raise holder["error"]
             return holder.get("result")
 
-        def node(machine):
+        def plan(machine):
+            # Register every applicable item before the worker can stall or
+            # exhaust the shared budget between actions.
+            actions = []
+
+            def expect(name, action=None, *, error=None):
+                item = {"node": machine.name, "name": name}
+                results.append(item)
+                if action is None:
+                    item.update(state="unavailable", error=error)
+                else:
+                    actions.append((item, action))
+
             process = getattr(machine, "process", None)
             running = process is not None and process.poll() is None
-            # Machine methods retain the locked framework's monitor, guest
-            # connection and screenshot tools. A stalled node shares the same
-            # collection deadline as every other node.
-            actions = [
-                ("state", lambda: {"running": running, "guest_ready": machine.is_up()}),
-                ("screenshot", lambda: machine.screenshot(f"final-{machine.name}.png")),
-                ("guest", lambda: run_guest(machine)),
-            ]
-            trailing = None
+            expect("state", lambda: {"running": running, "guest_ready": machine.is_up()})
             if not running:
-                actions = actions[:1]
-            elif not getattr(machine, "booted", False):
-                actions = actions[:2]
-                trailing = {
-                    "node": machine.name,
-                    "name": "guest",
-                    "state": "unavailable",
-                    "error": "VM startup has not completed",
-                }
+                return actions
+            expect("screenshot", lambda: machine.screenshot(f"final-{machine.name}.png"))
+            if not getattr(machine, "booted", False):
+                expect("guest", error="VM startup has not completed")
             elif not getattr(machine, "connected", False):
-                actions = actions[:2]
-                trailing = {
-                    "node": machine.name,
-                    "name": "guest",
-                    "state": "unavailable",
-                    "error": "guest shell backdoor is not connected",
-                }
-            for name, action in actions:
-                if time.monotonic() - started >= 30:
-                    break
-                item = {"node": machine.name, "name": name, "state": "complete"}
+                expect("guest", error="guest shell backdoor is not connected")
+            else:
+                expect("guest", lambda: run_guest(machine))
+            return actions
+
+        def node(actions):
+            for item, action in actions:
+                if time.monotonic() >= deadline:
+                    return
                 try:
-                    item["result"] = action()
+                    update = {"state": "complete", "result": action()}
                 except BaseException as error:
-                    item.update(state="unavailable", error=str(error))
-                record(item)
-            if trailing is not None and time.monotonic() - started < 30:
-                record(trailing)
+                    update = {"state": "unavailable", "error": str(error)}
+                with result_lock:
+                    if closed:
+                        return
+                    item.update(update)
 
         threads = []
         try:
             for machine in driver.machines:
-                thread = threading.Thread(target=node, args=(machine,), daemon=True)
+                thread = threading.Thread(target=node, args=(plan(machine),), daemon=True)
                 threads.append(thread)
                 thread.start()
             for thread in threads:
-                thread.join(max(0, 30 - (time.monotonic() - started)))
+                thread.join(max(0, deadline - time.monotonic()))
             with result_lock:
                 closed = True
                 pending = sum(thread.is_alive() for thread in threads)
-                missing = pending + sum(item["state"] != "complete" for item in results)
-                state = "partial" if missing else "complete"
-                if missing and not any(item["state"] == "complete" for item in results):
-                    state = "unavailable"
-                report = {"state": state, "unfinished_nodes": pending, "items": results}
-                (directory / "driver-diagnostics.json").write_text(json.dumps(report))
-                save(collection={"state": state}, phase="finished")
+            for item in results:
+                if "state" not in item:
+                    item.update(state="unavailable", error=deadline_error)
+            complete = sum(item["state"] == "complete" for item in results)
+            if pending == 0 and complete == len(results):
+                state = "complete"
+            else:
+                state = "partial" if complete else "unavailable"
+            report = {"state": state, "unfinished_nodes": pending, "items": results}
+            (directory / "driver-diagnostics.json").write_text(json.dumps(report))
+            save(collection={"state": state}, phase="finished")
         except BaseException:
             failed(receipt["outcome"])
             save(collection={"state": "unavailable"}, phase="finished")

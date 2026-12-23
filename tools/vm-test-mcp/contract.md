@@ -344,11 +344,14 @@ leaves the test outcome `unconfirmed`. Process status retains the actual client
 exit independently. Recovery can establish the assertion conclusion after an
 interrupted observation while preserving its recorded termination.
 
-Before driver cleanup, one collector shares 30 seconds across nodes, appending each
-completed node diagnostic item immediately. Nodes without an active test-driver
-shell backdoor (such as raw disk images) mark guest shell collection `unavailable`
-without blocking; connected guest commands run under the remaining collection budget.
-It retains available screenshots, guest journals/state, the original output and driver error
+Before driver cleanup, one collector shares 30 seconds across nodes and records each
+result as it arrives. `driver-diagnostics.json` reports each node's state. Running
+nodes also have screenshot and guest items. The guest item is `unavailable` during
+startup or without a connected shell backdoor (such as on raw disk images).
+Connected guest commands use the remaining budget. At the deadline, unfinished
+items are `unavailable` and `unfinished_nodes` counts node threads still running.
+Collection quality is independent of the test outcome. The collector retains
+available screenshots, guest journals/state, original output and driver error
 details. The original driver still owns test execution and shutdown. Successful
 output roots and sealed failed-build evidence both participate in indexing;
 worker restart can recover successful outputs from the original Nix GC-root links.
