@@ -2,7 +2,7 @@ name: Update flake inputs
 
 on:
   schedule:
-    - cron: "47 21 * * *"
+    - cron: "47 1 * * *"
   workflow_dispatch:
 
 permissions:
@@ -49,13 +49,54 @@ jobs:
           path: ${{ runner.temp }}/atlas-site
 
       - name: Configure Pages
+        id: pages
         uses: actions/configure-pages@v6
 
+      - name: Check live Atlas site digest
+        id: digest
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          site_dir="${RUNNER_TEMP}/atlas-site"
+          digest_file="${site_dir}/data/site-sha256.txt"
+          rm -f "$digest_file"
+          local_sha="$(
+            python3 - "$site_dir" <<'PY'
+          import hashlib
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1]).resolve()
+          digest = hashlib.sha256()
+          for path in sorted(p for p in root.rglob("*") if p.is_file()):
+              rel = path.relative_to(root).as_posix().encode("utf-8")
+              data = path.read_bytes()
+              digest.update(len(rel).to_bytes(8, "big") + rel)
+              digest.update(len(data).to_bytes(8, "big") + data)
+          print(digest.hexdigest())
+          PY
+          )"
+          printf '%s\n' "$local_sha" > "$digest_file"
+
+          live_sha=""
+          if [[ -n "${PAGES_BASE_URL:-}" ]]; then
+            live_sha="$(curl -fsSL --max-time 15 "${PAGES_BASE_URL%/}/data/site-sha256.txt" 2>/dev/null | tr -d '[:space:]' || true)"
+          fi
+          if [[ -n "$live_sha" && "$live_sha" == "$local_sha" ]]; then
+            printf 'Atlas site digest %s matches live Pages deployment; skipping upload.\n' "$local_sha"
+            printf 'changed=false\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'Atlas site digest %s differs from live Pages deployment (%s); deploying.\n' "$local_sha" "${live_sha:-none}"
+            printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload Pages artifact
+        if: steps.digest.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/atlas-site
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: steps.digest.outputs.changed == 'true'
         uses: actions/deploy-pages@v5
