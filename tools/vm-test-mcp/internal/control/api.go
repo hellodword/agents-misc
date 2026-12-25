@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
@@ -286,7 +287,7 @@ var Definitions = []Definition{
 	{"evidence_pin", "Retain evidence and its metadata until explicitly unpinned", EvidenceChange{}, true},
 	{"evidence_unpin", "Release an evidence retention pin", EvidenceChange{}, true},
 	{"evidence_delete", "Delete unpinned evidence after confirmed resource cleanup", EvidenceChange{}, true},
-	{"upload_delete", "Cancel writes and delete an unbound upload. Bound inputs follow execution_delete after cleanup and evidence handoff.", UploadDeleteRequest{}, true},
+	{"upload_delete", "Cancel writes and delete an unbound upload. Use execution_delete for bound inputs.", UploadDeleteRequest{}, true},
 	{"upload_objects", "Read a page of immutable upload object metadata", UploadObjectsRequest{}, false},
 	{"service_get", "Describe protocol capabilities, backend availability, admission and effective limits", struct{}{}, false},
 	{"service_observe", "Read bounded host pressure, controller cgroup quotas and call timings from the last 1..240 seconds (default 30); missing data is explicit and no argv, environment or output is included", ObserveRequest{}, false},
@@ -298,7 +299,7 @@ var Definitions = []Definition{
 	{"node_exec", "Run a short guest command through Guest Control independently of the command service", ExecRequest{}, true},
 	{"lab_cleanup", "Release remaining resources of an ended VirtualBox lab and verify cleanup", TaskChange{}, true},
 	{"execution_events", "Read events after a cursor", EventsRequest{}, false}, {"execution_log", "Read base64 execution log bytes using offset and limit. Continue with next_offset until eof.", LogRequest{}, false}, {"operation_get", "Read a durable operation receipt", OperationRequest{}, false},
-	{"lab_finish", "Submit a running lab conclusion and release resources; wait for cleanup.state=complete", FinishRequest{}, true}, {"lab_cancel", "Cancel a queued or executing task; wait for cleanup.state=complete", TaskChange{}, true}, {"lab_extend", "Extend an executing task with a concrete continued-work reason; independent startup deadlines do not change", ExtendRequest{}, true}, {"execution_delete", "After resource release and evidence handoff, delete the summary, all bound inputs and unpinned details. Pins and unexpired receipts remain.", ExecutionChange{}, true},
+	{"lab_finish", "Submit a running lab conclusion and release resources; wait for cleanup.state=complete", FinishRequest{}, true}, {"lab_cancel", "Cancel a queued or executing task; wait for cleanup.state=complete", TaskChange{}, true}, {"lab_extend", "Extend an executing task with a concrete continued-work reason; independent startup deadlines do not change", ExtendRequest{}, true}, {"execution_delete", "After resource release, delete a settled execution or discard blocked Nix evidence. Removes bound inputs and unpinned details. Pins and unexpired receipts remain.", ExecutionChange{}, true},
 	{"command_start", "Start argv. While pending, repeat with the same request_id and business inputs or follow wait.continue. target_id is reserved. Use operation.result.id after success. Finite waits for exit, group release and retained output. Service/interactive waits for start, then probe readiness.", StartRequest{}, true}, {"command_get", "Read compact command status and revision", CommandRequest{}, false}, {"command_read", "Read base64 output by byte offset; at_end is the current prefix, eof requires complete retention", ReadRequest{}, false}, {"command_input", "Persist ordered UTF-8 stdin or EOF (64KiB per packet, 64MiB and 4096 packets per command); waits for guest delivery (wait on input_written for child pipe write)", InputRequest{}, true}, {"command_cancel", "Request cancellation of one supervised process group; inspect command_get for confirmed termination", CancelCommandRequest{}, true},
 	{"upload_create", "Allocate an input and capability URL (/files/ uses no Bearer header). For kind=\"file\", PUT <url>/manifest {\"upload_id\",\"objects\":[{\"name\":\"blob\",\"size\",\"sha256\"}]}, GET <url>/missing, and PUT <url>/blob; for kind=\"cache\", pass --upload-id and --upload-url to vm-test-submit", TransferRequest{}, true}, {"upload_get", "Read state, execution_id, retention and deletion impact. expires applies only to the fresh URL. Use upload_objects for checksums.", TransferGetRequest{}, false},
 	{"guest_file_put", "Bind a ready upload to one lab and copy it to a guest path", PutRequest{}, true}, {"guest_file_get", "Archive a bounded guest file or directory as tar evidence within the 30-second Guest Control budget (stream large data via endpoint_open)", GetRequest{}, true},
@@ -403,7 +404,12 @@ func (s *Server) accept(ctx context.Context, name string, raw []byte) (any, erro
 	if !requestPattern.MatchString(request) {
 		return nil, wire.Fail("invalid_argument", "request_id must contain 1..128 identifier characters")
 	}
-	h := sha256.Sum256(append([]byte(name+"\n"), wire.JSON(args)...))
+	// Request receipts use the encoding/json canonical form independently of display encoding.
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(append([]byte(name+"\n"), encoded...))
 	hash := hex.EncodeToString(h[:])
 	accepted := time.Now()
 	if oneOf(name, "lab_create", "nix_job_create", "upload_create") {
@@ -414,7 +420,9 @@ func (s *Server) accept(ctx context.Context, name string, raw []byte) (any, erro
 	if s.closed {
 		return nil, wire.Fail("unavailable", "Service is stopping")
 	}
-	if op := s.requestOperation(name, request); op != nil {
+	if op, err := s.requestOperation(name, request); err != nil {
+		return nil, err
+	} else if op != nil {
 		if op.Hash != hash {
 			return nil, wire.Fail("request_conflict", "request_id was already used on this tool with different parameters")
 		}
@@ -428,7 +436,9 @@ func (s *Server) accept(ctx context.Context, name string, raw []byte) (any, erro
 		reason, err := s.backend.Available(probe, "nixos")
 		cancel()
 		s.mu.Lock()
-		if op := s.requestOperation(name, request); op != nil {
+		if op, err := s.requestOperation(name, request); err != nil {
+			return nil, err
+		} else if op != nil {
 			if op.Hash != hash {
 				return nil, wire.Fail("request_conflict", "request_id was already used on this tool with different parameters")
 			}
@@ -612,15 +622,16 @@ func page(cursor, limit, total int) (int, int, error) {
 
 func requestKey(tool, request string) string { return tool + "\n" + request }
 
-func (s *Server) requestOperation(tool, request string) *Operation {
+func (s *Server) requestOperation(tool, request string) (*Operation, error) {
 	if o := s.requests[requestKey(tool, request)]; o != nil {
-		return o
+		return o, nil
 	}
 	var o Operation
-	if s.db.OperationForRequest(s.ctx, tool, request, &o) == nil {
-		return &o
+	err := s.db.OperationForRequest(s.ctx, tool, request, &o)
+	if err == sql.ErrNoRows {
+		return nil, nil
 	}
-	return nil
+	return &o, err
 }
 
 type EvidenceChange struct {

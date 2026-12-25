@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hellodword/agents-misc/vm-test-mcp/internal/nixexecutor"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
@@ -135,5 +136,45 @@ func TestWorkerRetentionProtectsUnfinishedHandoff(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(w.root.Path, "administrator-directory")); err != nil {
 		t.Fatal("unowned directory was removed", err)
+	}
+}
+
+func TestPurgeReleasesBlockedEvidenceAndExecutorCopies(t *testing.T) {
+	w, _ := fixture(t, os.Getuid())
+	defer w.Close()
+	id := wire.ID()
+	if err := w.root.MkdirAll(id, 0700); err != nil {
+		t.Fatal(err)
+	}
+	req := Request{InstanceID: w.db.InstanceID, TaskID: id}
+	j := &Job{Request: req, State: "failed", Cleanup: "required", Execution: &wire.NixExecution{Resources: wire.NixResources{State: "blocked"}, Evidence: wire.NixEvidence{State: "blocked"}}}
+	j.Session.Executor = &nixexecutor.Session{ID: wire.ID()}
+	w.mu.Lock()
+	w.jobs[id] = j
+	w.mu.Unlock()
+	if _, err := w.Call("purge", req); err == nil || wire.Safe(err).Code != "cleanup_required" {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	j.Cleanup, j.Execution.Resources.State = "complete", "released"
+	w.streams[id] = 1
+	w.mu.Unlock()
+	if _, err := w.Call("purge", req); err == nil || wire.Safe(err).Code != "resource_busy" {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	delete(w.streams, id)
+	w.mu.Unlock()
+	for range 2 {
+		if _, err := w.Call("purge", req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.root.Lstat(id); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	stored, err := w.loadJob(id)
+	if err != nil || !stored.CopiesReleased || !w.executor.(*executorFixture).sessions[id].ArtifactsReleased {
+		t.Fatal(stored, err)
 	}
 }

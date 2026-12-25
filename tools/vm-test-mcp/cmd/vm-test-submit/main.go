@@ -142,7 +142,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		o.SmokeFile = filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "share", "vm-test-mcp", "vm-smoke.nix"))
-		if o.Test == "" && (o.WorkDir == "" || resumeErr != nil) {
+		if o.Test == "" && (smokeSet || o.WorkDir == "" || os.IsNotExist(resumeErr)) {
 			o.SmokeProject, err = filepath.Abs(*smokeProject)
 			if err != nil {
 				fmt.Fprintln(stderr, err)

@@ -90,7 +90,7 @@ func TestExecutionRetainsPhaseAndObservedClientResult(t *testing.T) {
 			drv := "/nix/store/" + strings.Repeat("0", 32) + "-test.drv"
 			metadata := wire.JSON(map[string]any{drv: map[string]any{"system": "x86_64-linux", "env": map[string]string{"vmTestRunID": strings.Repeat("a", 32), "vmTestAdapterVersion": "1", "allowSubstitutes": "", "requiredSystemFeatures": tc.features}}})
 			w.cfg.Nix = filepath.Join(w.root.Path, "fake-nix")
-			script := fmt.Sprintf("#!%s\ncase \"$1\" in\nstore) printf '{\"trusted\":false}';;\ncopy) %s;;\nderivation) printf '%%s' '%s';;\nbuild) %s;;\n*) exit 98;;\nesac\n", shell, tc.copy, metadata, tc.build)
+			script := fmt.Sprintf("#!%s\ncase \"$1\" in\nstore) printf '{\"trusted\":false}';;\ncopy) %s;;\nderivation) printf '%%s' '%s';;\nbuild) case \" $* \" in *' --option substitute false '*|*' --no-substitute '*) exit 96;; esac; %s;;\n*) exit 98;;\nesac\n", shell, tc.copy, metadata, tc.build)
 			if err = os.WriteFile(w.cfg.Nix, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -372,7 +372,7 @@ func TestVersionedDerivationJSON(t *testing.T) {
 			env["__json"] = `{"__noChroot":true,"requiredSystemFeatures":["kvm"]}`
 		}
 		data := wire.JSON(map[string]any{"version": 4, "derivations": map[string]any{filepath.Base(drv): map[string]any{"system": "x86_64-linux", "env": env}}})
-		e := derivationPolicy(data, Request{RunID: strings.Repeat("a", 32), UploadID: strings.Repeat("a", 32), Derivation: drv, System: "x86_64-linux"})
+		_, e := derivationPolicy(data, Request{RunID: strings.Repeat("a", 32), UploadID: strings.Repeat("a", 32), Derivation: drv, System: "x86_64-linux"})
 		if (e != nil) != noChroot {
 			t.Fatal(noChroot, e)
 		}
@@ -488,5 +488,45 @@ func TestCancellationAndDeadlineProduceCleanTerminalStates(t *testing.T) {
 				t.Fatalf("state=%s error=%v cleanup=%s active=%q", state, execErr, cleanup, active)
 			}
 		})
+	}
+}
+
+func TestColdJobLookupFailurePreservesRecord(t *testing.T) {
+	w, _ := fixture(t, os.Getuid())
+	defer w.Close()
+	req := Request{TaskID: wire.ID(), InstanceID: w.db.InstanceID}
+	if _, err := w.Call("resources", req); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	delete(w.jobs, req.TaskID)
+	_, err := w.db.Exec("UPDATE worker_jobs SET request='invalid' WHERE id=?", req.TaskID)
+	w.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"start", "resources", "resources_retry", "status"} {
+		if _, err := w.Call(method, req); err == nil || wire.Safe(err).Code == "not_found" {
+			t.Fatal(method, err)
+		}
+	}
+	var body string
+	if err := w.db.QueryRow("SELECT request FROM worker_jobs WHERE id=?", req.TaskID).Scan(&body); err != nil || body != "invalid" {
+		t.Fatal(body, err)
+	}
+}
+
+func TestWorkerRecoveryRequiresDurableState(t *testing.T) {
+	w, cfg := fixture(t, os.Getuid())
+	j := &Job{Request: Request{TaskID: wire.ID()}, State: "building", Cleanup: "pending"}
+	if err := w.save(j); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.db.Exec("CREATE TRIGGER deny_recovery BEFORE UPDATE ON worker_jobs BEGIN SELECT RAISE(ABORT,'recovery write'); END"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if got, err := newWorker(cfg, newExecutorFixture()); got != nil || err == nil || !strings.Contains(err.Error(), "recovery write") {
+		t.Fatal(got, err)
 	}
 }

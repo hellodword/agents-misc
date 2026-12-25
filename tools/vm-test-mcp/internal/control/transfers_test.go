@@ -515,3 +515,50 @@ func TestLargeClosureNarInfoAndManifestFieldValidation(t *testing.T) {
 		t.Fatal("oversized narinfo accepted")
 	}
 }
+
+func TestUnverifiedSizeIsLocalToManifest(t *testing.T) {
+	s, _ := testServer(t)
+	body := "verified input"
+	hash := sha256.Sum256([]byte(body))
+	id, url := newUpload(t, s, "file")
+	m := wire.UploadManifest{UploadID: id, Objects: []wire.UploadObject{{Name: "blob", SHA256: hex.EncodeToString(hash[:]), Size: 0}}}
+	transferHTTP(t, s, "PUT", url+"/manifest", string(wire.JSON(m)), 200)
+	transferHTTP(t, s, "PUT", url+"/blob", "", 400)
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM input_objects").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	genuine, _ := fileUpload(t, s, body)
+	if readUpload(t, s, genuine)["state"] != "ready" {
+		t.Fatal("verified object unavailable")
+	}
+	transferHTTP(t, s, "GET", url+"/missing", "", 200)
+	if readUpload(t, s, id)["state"] != "open" {
+		t.Fatal("mismatched reservation reused verified bytes")
+	}
+}
+
+func TestCacheMetadataReuseValidatesDestination(t *testing.T) {
+	for _, name := range []string{"nix-cache-info", strings.Repeat("0", 32) + ".narinfo"} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := testServer(t)
+			drv, objects := cacheObjects()
+			objects[name] = "opaque bytes"
+			id, url := newUpload(t, s, "cache")
+			declareUpload(t, s, id, url, drv, objects)
+			fileUpload(t, s, objects[name])
+			for _, reply := range []string{
+				transferHTTP(t, s, "GET", url+"/missing", "", 409),
+				transferHTTP(t, s, "PUT", url+"/"+name, objects[name], 400),
+			} {
+				if !strings.Contains(reply, "invalid_cache") {
+					t.Fatal(reply)
+				}
+			}
+			var missing bool
+			if err := s.db.QueryRow("SELECT body IS NULL FROM transfer_objects WHERE transfer_id=? AND name=?", id, name).Scan(&missing); err != nil || !missing {
+				t.Fatal(missing, err)
+			}
+		})
+	}
+}

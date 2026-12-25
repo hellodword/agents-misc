@@ -2,51 +2,60 @@ package worker
 
 import (
 	"context"
+	"time"
+
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/nixexecutor"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
-	"time"
 )
 
-// An acknowledgement is accepted only after controller publication and durable
-// indexing. Every retry finishes both filesystem and index cleanup.
-func (w *Worker) handoff(j *Job, digest string) (any, error) {
+// Seal the file index before releasing either copy. Only explicit deletion
+// can discard evidence without a verified controller manifest.
+func (w *Worker) releaseEvidence(j *Job, digest string, discard bool) (any, error) {
 	j.io.Lock()
 	defer j.io.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.streams[j.Request.TaskID] > 0 {
+	if j.collecting || w.streams[j.Request.TaskID] > 0 {
 		return nil, wire.Fail("resource_busy", "Evidence transfer is still active")
 	}
-	if j.Cleanup != "complete" {
-		return nil, wire.Fail("cleanup_required", "Resources must be released before evidence handoff")
+	if j.Cleanup != "complete" || j.Execution == nil || !j.Execution.Resources.Released() {
+		return nil, wire.Fail("cleanup_required", "Resources must be released before evidence cleanup")
 	}
-	if j.Execution.Evidence.State != "transferring" && j.Execution.Evidence.State != "complete" {
-		return nil, wire.Fail("invalid_state", "Evidence manifest is not ready for acknowledgement")
+	if !discard {
+		if j.Execution.Evidence.State != "transferring" && j.Execution.Evidence.State != "complete" {
+			return nil, wire.Fail("invalid_state", "Evidence manifest is not ready for acknowledgement")
+		}
+		if j.HandoffComplete {
+			if j.ManifestDigest != digest || digest == "" {
+				return nil, wire.Fail("request_conflict", "Handoff manifest changed")
+			}
+		} else {
+			files := []wire.HandoffFile{}
+			for _, f := range j.Files {
+				files = append(files, wire.HandoffFile{ID: f.ID, Size: f.Size, SHA256: f.SHA256})
+			}
+			if wire.ManifestDigest(files) != digest {
+				return nil, wire.Fail("evidence_integrity", "Handoff digest differs from retained evidence")
+			}
+		}
 	}
-	if j.HandoffComplete {
-		if j.ManifestDigest != digest {
-			return nil, wire.Fail("request_conflict", "Handoff manifest changed")
-		}
-	} else {
-		files := []wire.HandoffFile{}
-		for _, f := range j.Files {
-			files = append(files, wire.HandoffFile{ID: f.ID, Size: f.Size, SHA256: f.SHA256})
-		}
-		if wire.ManifestDigest(files) != digest {
-			return nil, wire.Fail("evidence_integrity", "Handoff digest differs from retained evidence")
-		}
-		j.HandoffComplete = true
-		j.ManifestDigest = digest
+	if !j.HandoffComplete {
+		previous := j.ManifestDigest
+		j.HandoffComplete, j.ManifestDigest = true, digest
 		if err := w.save(j); err != nil {
-			j.HandoffComplete = false
+			j.HandoffComplete, j.ManifestDigest = false, previous
 			return nil, err
 		}
 	}
+	req := w.sessionRequest(j, "")
 	w.mu.Unlock()
 	var err error
-	if j.Session.Executor != nil {
+	if req.SessionID != "" {
 		var released nixexecutor.Session
-		err = w.executor.Call(context.Background(), "evidence_release", w.sessionRequest(j, ""), &released)
+		err = w.executor.Call(context.Background(), "evidence_release", req, &released)
+		if err == nil && !released.ArtifactsReleased {
+			err = wire.Fail("executor_protocol_error", "Executor did not confirm evidence removal")
+		}
 	}
 	if err == nil {
 		err = w.root.RemoveAll(j.Request.TaskID)

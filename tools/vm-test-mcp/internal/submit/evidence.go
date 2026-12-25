@@ -72,41 +72,55 @@ func collectEvidence(ctx context.Context, session *mcp.ClientSession, root *safe
 		d.State = "manifest_only"
 		return d, save()
 	}
-	if err := save(); err != nil {
-		return d, err
-	}
 	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("evidence redirects are not allowed") }}
+	err := d.download(ctx, progress, save, func(f *evidenceFile) error {
+		return downloadEvidence(ctx, session, client, root, f)
+	})
+	return d, err
+}
+
+func (d *evidenceDownload) download(ctx context.Context, progress io.Writer, save func() error, fetch func(*evidenceFile) error) error {
+	if err := save(); err != nil {
+		return err
+	}
 	var first error
 	var complete int
+	nextSave := time.Now().Add(2 * time.Second)
 	for i := range d.Files {
+		if err := ctx.Err(); err != nil {
+			if first == nil {
+				first = err
+			}
+			break
+		}
 		f := &d.Files[i]
 		f.Local = "artifacts/" + f.ID
-		err := downloadEvidence(ctx, session, client, root, f)
+		err := fetch(f)
 		if err != nil {
 			f.State, f.Error = "pending", err.Error()
 			if first == nil {
 				first = err
+				nextSave = time.Time{}
 			}
 		} else {
 			f.State = "complete"
 			complete++
 		}
-		if err := save(); err != nil {
-			return d, err
-		}
-		if ctx.Err() != nil {
-			break
+		if i+1 < len(d.Files) && time.Now().After(nextSave) {
+			if err := save(); err != nil {
+				return err
+			}
+			nextSave = time.Now().Add(2 * time.Second)
 		}
 	}
-	d.State = "complete"
-	if complete != len(d.Files) {
-		d.State = "pending"
+	if complete == len(d.Files) {
+		d.State = "complete"
 	}
 	fmt.Fprintf(progress, "Evidence: %d/%d files retained; manifest %s\n", complete, len(d.Files), d.Manifest)
 	if err := save(); err != nil {
-		return d, err
+		return err
 	}
-	return d, first
+	return first
 }
 
 func matchesEvidence(root *safefs.Root, name string, item *evidenceFile) bool {

@@ -154,7 +154,9 @@ func (e *Executor) recover() error {
 		r := &runtimeSession{session: s, children: map[*exec.Cmd]bool{}}
 		e.sessions[s.ID] = r
 		if s.ExecutorInstance != e.db.InstanceID || s.Group != filepath.Join(e.groups, "job-"+s.ID) {
-			e.block(r, "executor_identity", "Stored session does not match this executor's resource boundary", "administrator")
+			if err := e.block(r, "executor_identity", "Stored session does not match this executor's resource boundary", "administrator"); err != nil {
+				return err
+			}
 			continue
 		}
 		if s.BootID != e.boot {
@@ -174,7 +176,9 @@ func (e *Executor) recover() error {
 			if g != nil {
 				g.close()
 			}
-			e.block(r, "executor_identity", "Session cgroup identity cannot be confirmed", "administrator")
+			if err := e.block(r, "executor_identity", "Session cgroup identity cannot be confirmed", "administrator"); err != nil {
+				return err
+			}
 			continue
 		}
 		r.group = g
@@ -447,7 +451,7 @@ func (e *Executor) stopLocked(r *runtimeSession, reason string) error {
 		go e.observeRelease(r)
 	}
 	if r.group == nil {
-		e.block(r, "executor_identity", "Session group could not be opened; inspect the host before recovery", "administrator")
+		return errors.Join(err, e.block(r, "executor_identity", "Session group could not be opened; inspect the host before recovery", "administrator"))
 	}
 	return err
 }
@@ -461,11 +465,11 @@ func (e *Executor) releaseAttempt(r *runtimeSession) {
 	x.ReleaseStarted, x.ReleaseDeadline = &now, &end
 }
 
-func (e *Executor) block(r *runtimeSession, code, message, actor string) {
+func (e *Executor) block(r *runtimeSession, code, message, actor string) error {
 	now := time.Now().UTC()
 	r.session.Resources.State, r.session.Resources.Observed = "blocked", &now
 	r.session.Resources.Error = &wire.Error{Code: code, Message: message, Retry: "reconcile", NextAction: "Inspect the executor session and recover the existing job after resolving its resource error", Details: map[string]any{"stage": "resources", "session_id": r.session.ID, "required_actor": actor}}
-	_ = e.save(r.session)
+	return e.save(r.session)
 }
 
 func (e *Executor) released(r *runtimeSession, confirmation string) error {

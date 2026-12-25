@@ -24,7 +24,6 @@ func (b *Backends) Nix(ctx context.Context, action string, t *Task) (json.RawMes
 }
 func (b *Backends) Available(ctx context.Context, kind string) (string, error) {
 	if kind == "nixos" {
-		b.backendIdentities.Store(kind, backendIdentity{State: "unobserved", Observed: time.Now().UTC()})
 		if b.NixBackend == nil || b.NixBackend.Client == nil {
 			return "nix_disabled", nil
 		}

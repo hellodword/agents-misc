@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,7 @@ type Server struct {
 	pending              []pendingDispatch
 	mu                   sync.Mutex
 	retentionMu          sync.Mutex
+	purging              map[string]bool
 	evidenceMu           sync.Mutex
 	evidenceBytes        int64
 	lastRetention        time.Time
@@ -69,6 +71,7 @@ func New(cfg config.Config, b Backend) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, root: root, db: db, backend: b, ctx: ctx, cancel: cancel, operations: map[string]*Operation{}, requests: map[string]*Operation{}, transfers: map[string]*Transfer{}, runtime: map[string]*Runtime{}, uploading: map[string]*Upload{}}
+	s.purging = map[string]bool{}
 	s.performance = telemetry.New()
 	s.uploadSlots = make(chan struct{}, globalUploadConcurrency)
 	s.performancePending = map[string]time.Time{}
@@ -197,6 +200,9 @@ func (s *Server) persist(docs ...record) {
 	}
 }
 func (s *Server) save(t *Task) {
+	if t.Purged || s.purging[t.ID] {
+		return
+	}
 	if t.Ended != nil && t.DetailExpires == nil {
 		expires := s.detailExpiry(&t.executionRecord)
 		t.DetailExpires = &expires
@@ -230,6 +236,9 @@ func (s *Server) task(id string) (*Task, error) {
 	}
 	var t Task
 	if err := s.db.Load(s.ctx, "task", id, &t); err != nil {
+		if err != sql.ErrNoRows {
+			return nil, err
+		}
 		return nil, wire.Fail("not_found", "Execution not found")
 	}
 	return &t, nil
@@ -329,22 +338,23 @@ func (s *Server) schedule() {
 			reason, e := s.backend.Available(ctx, next.Kind)
 			cancel()
 			s.mu.Lock()
-			if e != nil || reason != "" {
-				next.Reason = "backend_unavailable"
-				if reason != "" {
-					next.Reason = reason
-				}
-				if next.Kind == "nixos" && oneOf(reason, "worker_unavailable", "nix_disabled") && next.State == "queued" {
-					// No build was submitted. This does not require daemon cleanup.
-					now := time.Now().UTC()
-					next.State, next.Cleanup, next.Ended = "failed", "complete", &now
-				}
-				s.save(next)
+			if next.State != "queued" || next.Purged || s.purging[next.ID] {
 				s.active = ""
 				s.mu.Unlock()
 				continue
 			}
-			if next.State != "queued" {
+			if e != nil || reason != "" {
+				if reason == "" {
+					reason = "backend_unavailable"
+				}
+				if next.Reason != reason {
+					next.Reason = reason
+					if next.Kind == "nixos" && reason == "nix_disabled" {
+						next.State = "failed"
+						s.finishUndispatched(next)
+					}
+					s.save(next)
+				}
 				s.active = ""
 				s.mu.Unlock()
 				continue
@@ -405,6 +415,11 @@ func (s *Server) execute(t *Task) {
 		err = s.prepare(t, r)
 	} else {
 		s.mu.Lock()
+		if t.Terminal() {
+			s.mu.Unlock()
+			s.releaseNix(t)
+			return
+		}
 		t.nix().Dispatched = true
 		t.nix().Evidence = wire.NixEvidence{State: "pending"}
 		s.save(t)
@@ -644,6 +659,10 @@ func (s *Server) observe(t *Task, r *Runtime) {
 					continue
 				}
 				s.mu.Lock()
+				if t.Purged || s.purging[t.ID] || t.Cleanup == "complete" {
+					s.mu.Unlock()
+					return
+				}
 				if v.Execution != nil && string(wire.JSON(t.nix().NixExecution)) != string(wire.JSON(v.Execution)) {
 					t.nix().NixExecution, t.Failure = v.Execution, v.Execution.Error
 					if t.Failure == nil {

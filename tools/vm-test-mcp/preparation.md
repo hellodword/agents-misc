@@ -219,8 +219,11 @@ to `10.0.2.2`, NAT DNS to `10.0.2.3` and the router address to `10.0.2.15`.
 The controller enables NAT loopback access for UDP publication replies and the
 real-address resolver. Guest forwarding to these host interfaces is blocked.
 
-The default `egress="host"` relies on the host system resolver and its routing
-policy. If the host returns FakeIP addresses in `198.18.0.0/15`, the host must
+The default `egress="host"` routes guest traffic through the host's active
+egress stack. A workstation's local proxy can send selected domains directly
+under split-DNS or FakeIP rules. For strict offline containment, set
+`internet=false` and leave endpoints unpublished, or isolate the lab network.
+If the host returns FakeIP addresses in `198.18.0.0/15`, the host must
 also handle transparent outbound connections to those addresses and enforce
 the final destination policy. For `egress="host-real"`, provide a DNS listener
 on host loopback `127.0.0.1:5300` for UDP and TCP. It should reuse host
@@ -287,6 +290,11 @@ executable. The explicit sudo launch authorizes the current build and this
 configuration. The executor reads it once at startup; later edits require a
 restart. Host users who can change the checkout or configuration belong to this
 administrative trust boundary. Runtime worker requests cannot change the policy.
+The `just nix-executor` development recipe uses the workspace configuration for
+local operator sessions. Bind production services to a root-owned path such as
+`/etc/vm-test-mcp/config.yaml`. Host resource exhaustion is outside the service
+security boundary. Configure any required per-session memory and PID ceilings
+at the host level in addition to daemon limits and disk quotas.
 
 The executor stores state at `/var/lib/vm-test-nix-executor` and listens at
 `/run/vm-test-nix-executor/control.sock`. Both paths are fixed, and the worker
@@ -307,6 +315,11 @@ availability. Before importing each job it uses that job's endpoint for
 and build all use the same endpoint. The executor uses the local store directly;
 it does not forward builds to the shared host daemon. The client's
 `build-users-group` may be empty because root daemon defaults own build identities.
+Install `nix-store` beside the worker's `nix` executable. The worker queries
+fixed-output paths from the recursive derivation graph, fetches missing outputs
+with builders disabled and pins them for the test. Provide trusted substitutes
+or prepopulate the host store for those outputs. A missing fixed output denies
+the job before the test build.
 Startup does not run a build or start a VM. Verify sandbox isolation, build-user
 identity, complete descendant containment and KVM access during acceptance.
 
@@ -450,9 +463,11 @@ resource release. Each attempt is bounded; transient errors retry at most three
 times with 1s/5s delays. Permission, storage-capacity, integrity and identity
 failures report the actor and required action without repeated automatic replay.
 The manifest and acknowledgement are durable, so retries reuse verified objects.
-Worker copies and GC roots remain until controller publication and acknowledgement
-are complete. Pending handoff remains protected from TTL, pressure reclaim and
-explicit deletion. Each executor session has its own build directory and enables
+TTL and pressure reclamation protect unfinished handoffs. If evidence is
+`blocked` after resource release and the files can be discarded, use
+`execution_delete` to release the worker copies, GC roots and executor build
+directory along with the execution and bound inputs. Active transfers must
+finish first. Each executor session has its own build directory and enables
 `keep-failed`. Resource release seals its files; the worker retrieves ordinary
 driver-evidence files by opaque identity, then the controller verifies and publishes
 them. Acknowledgement releases the session build directory. Successful output links

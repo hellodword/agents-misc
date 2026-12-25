@@ -59,18 +59,20 @@ func directoryBytes(root string, excludeRuntime bool, seen map[[2]uint64]bool) (
 	})
 	return size, err
 }
-func (s *Server) evidenceUsage() (int64, error) {
-	seen := map[[2]uint64]bool{}
-	size, err := directoryBytes(filepath.Join(s.root.Path, "tasks"), true, seen)
+
+// An empty execution ID includes all tasks and released inputs.
+func (s *Server) executionBytes(id string, seen map[[2]uint64]bool) (int64, error) {
+	size, err := directoryBytes(filepath.Join(s.root.Path, "tasks", id), true, seen)
 	if err != nil {
 		return 0, err
 	}
-	bodies, err := directoryBytes(filepath.Join(s.root.Path, "bodies"), false, seen)
-	if err != nil {
-		return 0, err
+	query := "SELECT id FROM transfers WHERE task_id=?"
+	args := []any{id}
+	if id == "" {
+		query = "SELECT t.id FROM transfers t JOIN executions e ON t.task_id=e.id WHERE e.cleanup='complete'"
+		args = nil
 	}
-	size += bodies
-	rows, err := s.db.QueryContext(s.ctx, `SELECT t.id FROM transfers t JOIN executions e ON t.task_id=e.id WHERE e.cleanup='complete'`)
+	rows, err := s.db.QueryContext(s.ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -97,6 +99,20 @@ func (s *Server) evidenceUsage() (int64, error) {
 		}
 		size += n
 	}
+	return size, nil
+}
+
+func (s *Server) evidenceUsage() (int64, error) {
+	seen := map[[2]uint64]bool{}
+	size, err := s.executionBytes("", seen)
+	if err != nil {
+		return 0, err
+	}
+	bodies, err := directoryBytes(filepath.Join(s.root.Path, "bodies"), false, seen)
+	if err != nil {
+		return 0, err
+	}
+	size += bodies
 	if provider, ok := s.backend.(interface {
 		EvidenceUsage(context.Context) (int64, error)
 	}); ok {
@@ -226,6 +242,13 @@ func (s *Server) retention(t *Transfer) uploadRetention {
 			r.NextAction = "Follow the Nix job. Verified import can release the cache when recovery no longer needs it."
 		}
 		return r
+	}
+	if !settled && owner.Kind == "nixos" && s.pendingPurge(t.TaskID) == nil {
+		if job, err := s.task(t.TaskID); err == nil && s.canDiscardEvidence(job) {
+			r.Reason, r.CanDelete = "evidence_blocked", true
+			r.NextAction = "Recover evidence or use execution_delete to discard retained copies and all bound inputs"
+			return r
+		}
 	}
 	if !settled || s.pendingPurge(t.TaskID) != nil {
 		r.Reason, r.NextAction = "execution_settling", "Check outstanding operations, resource release and evidence handoff on the owning execution"
@@ -396,6 +419,7 @@ func (s *Server) reclaim(now time.Time, pressure bool) error {
 func (s *Server) forget(id string) {
 	for i, t := range s.tasks {
 		if t.ID == id {
+			t.Purged = true
 			s.tasks = append(s.tasks[:i], s.tasks[i+1:]...)
 			break
 		}

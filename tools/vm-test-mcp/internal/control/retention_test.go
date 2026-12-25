@@ -280,3 +280,34 @@ func TestIndependentPinReceiptAndOrphanLifetimes(t *testing.T) {
 		t.Fatal("receipt TTL removed pin", err)
 	}
 }
+
+type usageBackend struct {
+	fakeBackend
+	scans int
+}
+
+func (b *usageBackend) EvidenceUsage(context.Context) (int64, error) {
+	b.scans++
+	return 0, nil
+}
+
+func TestPressureVerifiesLowWaterAfterBatch(t *testing.T) {
+	b := &usageBackend{}
+	s, err := New(testConfig(t), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := range 12 {
+		retainedFixture(t, s, time.Now().UTC().Add(time.Duration(i)*time.Second), true, i == 0)
+	}
+	s.cfg.Storage.LowWaterBytes = 2 * 1024
+	b.scans = 0
+	if err := s.reclaimPressure(); err != nil || b.scans != 2 {
+		t.Fatal(b.scans, err)
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM evidence").Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+}

@@ -71,3 +71,23 @@ func TestManualFailureKeepsStdoutEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestSmokeProjectMustMatchResumedWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	conn := filepath.Join(dir, "client.yaml")
+	if err := os.WriteFile(conn, []byte("endpoint: http://127.0.0.1:1/mcp\ntoken: synthetic\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	journal := wire.JSON(map[string]any{"request_id": "smoke", "endpoint": "http://127.0.0.1:1/mcp", "smoke_project": dir})
+	if err := os.WriteFile(filepath.Join(dir, "run.json"), journal, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"--config", conn, "--work-dir", dir, "--smoke-project", filepath.Join(dir, "other")}, &stdout, &stderr)
+	if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "different submission") {
+		t.Fatal(code, stdout.String(), stderr.String())
+	}
+}

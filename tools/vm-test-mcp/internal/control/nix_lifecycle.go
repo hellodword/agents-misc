@@ -18,10 +18,22 @@ func (s *Server) nixRuntime(t *Task) *Runtime {
 	return r
 }
 
+func (s *Server) finishUndispatched(t *Task) {
+	now := time.Now().UTC()
+	t.Ended, t.Cleanup = &now, "complete"
+	t.nix().Evidence = wire.NixEvidence{State: "complete"}
+	t.nix().NixExecution = &wire.NixExecution{Resources: wire.NixResources{State: "unallocated"}, Evidence: t.nix().Evidence}
+	s.completeTransfers(t.ID)
+}
+
 func (s *Server) releaseNix(t *Task, retry ...bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Tasks.CleanupTimeout.Value())
 	defer cancel()
 	s.mu.Lock()
+	if t.Purged || s.purging[t.ID] || t.Cleanup == "complete" {
+		s.mu.Unlock()
+		return
+	}
 	r := s.nixRuntime(t)
 	s.mu.Unlock()
 	if lockContext(ctx, &r.cleanup) != nil {
@@ -29,24 +41,21 @@ func (s *Server) releaseNix(t *Task, retry ...bool) {
 	}
 	defer r.cleanup.Unlock()
 	s.mu.Lock()
-	if t.Ended == nil {
-		now := time.Now().UTC()
-		t.Ended = &now
-	}
-	if t.Cleanup == "complete" {
+	if t.Purged || s.purging[t.ID] || t.Cleanup == "complete" {
 		s.mu.Unlock()
 		return
 	}
 	r.cancel()
 	if !t.nix().Dispatched {
-		t.Cleanup = "complete"
-		t.nix().NixExecution = &wire.NixExecution{Resources: wire.NixResources{State: "unallocated"}, Evidence: wire.NixEvidence{State: "complete"}}
-		t.nix().Evidence = wire.NixEvidence{State: "complete"}
-		s.completeTransfers(t.ID)
+		s.finishUndispatched(t)
 		s.save(t)
 		s.releaseScheduler(t)
 		s.mu.Unlock()
 		return
+	}
+	if t.Ended == nil {
+		now := time.Now().UTC()
+		t.Ended = &now
 	}
 	t.Cleanup = "running"
 	s.save(t)
@@ -63,6 +72,13 @@ func (s *Server) releaseNix(t *Task, retry ...bool) {
 }
 
 func (s *Server) applyNixResources(t *Task, raw []byte, err error) {
+	if t.Purged || s.purging[t.ID] || t.Cleanup == "complete" {
+		return
+	}
+	if t.Ended == nil {
+		now := time.Now().UTC()
+		t.Ended = &now
+	}
 	var v struct {
 		Execution     *wire.NixExecution `json:"execution"`
 		NeverAccepted bool               `json:"never_accepted"`
@@ -121,7 +137,13 @@ func (s *Server) nixLifecycleLocked() {
 		return
 	}
 	for _, t := range s.tasks {
-		if t.Kind != "nixos" || !t.Terminal() || t.settled() {
+		if t.Kind != "nixos" || t.Purged || s.purging[t.ID] || !t.Terminal() || t.settled() {
+			continue
+		}
+		if !t.nix().Dispatched {
+			s.finishUndispatched(t)
+			s.save(t)
+			s.releaseScheduler(t)
 			continue
 		}
 		r := s.nixRuntime(t)
@@ -138,17 +160,10 @@ func (s *Server) nixLifecycleLocked() {
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				r.nixObserving = false
-				if t.Cleanup != "complete" {
-					s.applyNixResources(t, raw, err)
-				}
+				s.applyNixResources(t, raw, err)
 			}()
 		}
 		e := &t.nix().Evidence
-		if t.Cleanup == "complete" && !t.nix().Dispatched {
-			e.State = "complete"
-			s.save(t)
-			continue
-		}
 		if t.Cleanup != "complete" || r.nixCollecting || s.nixEvidenceActive >= 2 || e.State == "blocked" || e.NextAttempt != nil && time.Now().Before(*e.NextAttempt) {
 			continue
 		}
@@ -172,6 +187,9 @@ func (s *Server) collectNixEvidence(t *Task, r *Runtime) {
 	defer s.mu.Unlock()
 	r.nixCollecting = false
 	s.nixEvidenceActive--
+	if t.Purged || s.purging[t.ID] {
+		return
+	}
 	e := &t.nix().Evidence
 	now := time.Now().UTC()
 	e.Updated = &now
@@ -238,10 +256,14 @@ func (s *Server) transferNixEvidence(ctx context.Context, t *Task) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if input, err := s.transfer(t.nix().CacheID); err == nil {
-		return s.removeTransfer(input)
+	input, err := s.transfer(t.nix().CacheID)
+	if err != nil {
+		if wire.Safe(err).Code == "not_found" {
+			return nil
+		}
+		return err
 	}
-	return nil
+	return s.removeTransfer(input)
 }
 
 func (t *Task) applyNixTestResult() {
@@ -278,7 +300,7 @@ func nixLifecycleError(t *Task, stage string, err error) *wire.Error {
 func (s *Server) recoverNix(id, scope string) (any, error) {
 	s.mu.Lock()
 	t, err := s.task(id)
-	if err == nil && (t.Kind != "nixos" || !t.Terminal()) {
+	if err == nil && (t.Kind != "nixos" || t.Purged || s.purging[id] || !t.Terminal()) {
 		err = wire.Fail("invalid_state", "Recovery requires an ended Nix job")
 	}
 	if err != nil {
@@ -295,6 +317,10 @@ func (s *Server) recoverNix(id, scope string) (any, error) {
 			s.mu.Unlock()
 			_, retryErr := s.backend.Nix(s.ctx, "evidence_retry", snapshot)
 			s.mu.Lock()
+			if t.Purged || s.purging[id] {
+				s.mu.Unlock()
+				return nil, wire.Fail("invalid_state", "Execution is being deleted")
+			}
 			if retryErr != nil {
 				s.mu.Unlock()
 				return nil, retryErr

@@ -41,9 +41,10 @@ func TestDefaultBusinessWaitAndDisconnect(t *testing.T) {
 		t.Fatal("observer should time out")
 	}
 	s.mu.Lock()
-	pending := clone(s.requestOperation("lab_create", "disconnected"))
+	receipt, err := s.requestOperation("lab_create", "disconnected")
+	pending := clone(receipt)
 	s.mu.Unlock()
-	if pending == nil || pending.TaskID == "" {
+	if err != nil || pending == nil || pending.TaskID == "" {
 		t.Fatal("accepted target was lost")
 	}
 	ended, err := s.Call(ctx, "lab_cancel", wire.JSON(TaskChange{Change: Change{"release"}, TaskID: TaskID{op.TaskID}}))

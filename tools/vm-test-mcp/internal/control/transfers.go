@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -201,6 +202,28 @@ type narInfo struct {
 	Store, URL, Hash string
 	Size             int64
 	References       []string
+}
+
+func cacheMetadataLimit(name string) int64 {
+	switch {
+	case name == "nix-cache-info":
+		return 65536
+	case strings.HasSuffix(name, ".narinfo"):
+		return wire.MaxNarInfoBytes
+	default:
+		return 0
+	}
+}
+
+func validateCacheMetadata(name string, data []byte) error {
+	if name == "nix-cache-info" {
+		if string(data) != "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n" {
+			return wire.Fail("invalid_cache", "Cache description is service-owned")
+		}
+		return nil
+	}
+	_, err := parseNarInfo(name, data)
+	return err
 }
 
 func parseNarInfo(name string, data []byte) (narInfo, error) {
@@ -538,7 +561,7 @@ func (s *Server) Files(w http.ResponseWriter, r *http.Request) {
 	var retained []byte
 	e = s.db.QueryRowContext(ctx, "SELECT body FROM input_objects WHERE sha256=? AND size=?", expectedHash, expectedSize).Scan(&retained)
 	s.mu.Unlock()
-	if e != nil {
+	if e != nil && e != sql.ErrNoRows {
 		if ctx.Err() != nil {
 			httpError(w, 408, ctx.Err())
 			return
@@ -546,12 +569,24 @@ func (s *Server) Files(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 409, e)
 		return
 	}
+	var reader io.Reader = uploadReader{ctx, r.Body}
+	if limit := cacheMetadataLimit(name); limit != 0 {
+		data, err := io.ReadAll(io.LimitReader(reader, min(expectedSize, limit)+1))
+		if err == nil {
+			err = validateCacheMetadata(name, data)
+		}
+		if err != nil {
+			httpError(w, 400, err)
+			return
+		}
+		reader = bytesReader(data)
+	}
 	if len(retained) > 0 {
 		var object Object
 		if e = json.Unmarshal(retained, &object); e == nil {
 			var n int64
 			var h string
-			n, h, e = hashFile(uploadReader{ctx, r.Body}, expectedSize)
+			n, h, e = hashFile(reader, expectedSize)
 			if e == nil && (n != object.Size || h != object.SHA256) {
 				e = wire.Fail("object_conflict", "Published upload bytes are immutable")
 			}
@@ -579,26 +614,6 @@ func (s *Server) Files(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength >= 0 && r.ContentLength != expectedSize {
 		httpError(w, 400, wire.Fail("size_mismatch", "Object length differs from manifest"))
 		return
-	}
-	var reader io.Reader = uploadReader{ctx, r.Body}
-	if strings.HasSuffix(name, ".narinfo") || name == "nix-cache-info" {
-		limit := int64(wire.MaxNarInfoBytes)
-		if name == "nix-cache-info" {
-			limit = 65536
-		}
-		data, err := io.ReadAll(io.LimitReader(reader, min(expectedSize, limit)+1))
-		e = err
-		if e == nil && name != "nix-cache-info" {
-			_, e = parseNarInfo(name, data)
-		}
-		if e == nil && name == "nix-cache-info" && string(data) != "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n" {
-			e = wire.Fail("invalid_cache", "Cache description is service-owned")
-		}
-		if e != nil {
-			httpError(w, 400, e)
-			return
-		}
-		reader = bytesReader(data)
 	}
 	staged := path.Join("input-objects", ".object-"+wire.ID())
 	defer s.root.Remove(staged)

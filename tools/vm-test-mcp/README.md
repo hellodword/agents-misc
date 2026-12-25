@@ -12,8 +12,9 @@ on a Unix socket. Both processes may use the same account. A root executor
 creates a private Nix daemon endpoint and delegated cgroup for each job, using
 the existing host store. Administrator configuration, these processes, VirtualBox
 isolation and the Nix sandbox form the trusted boundary. Requests, uploads
-and test code are untrusted. Guest escapes through VirtualBox vulnerabilities are
-outside this design.
+and test code are untrusted. Guest escapes through VirtualBox vulnerabilities
+and host resource exhaustion are outside this security boundary. The daemon
+and storage quotas provide no per-session memory or PID ceiling.
 
 ## Build and prepare
 
@@ -78,8 +79,9 @@ just --justfile tools/vm-test-mcp/justfile nix-executor # Host: sudo, delegated 
 just --justfile tools/vm-test-mcp/justfile nix-worker   # Host: ordinary Nix worker account.
 ```
 
-All commands build the package as needed, remain in the foreground and read
-`tools/vm-test-mcp/config.yaml`; override with `--config /absolute/config.yaml`.
+These development recipes build the package as needed, remain in the foreground
+and read `tools/vm-test-mcp/config.yaml`. For production, bind the service to a
+root-owned configuration such as `--config /etc/vm-test-mcp/config.yaml`.
 Set `nix.enabled: true`, fill in the shared ordinary account's UID for
 `nix.controller_uid` and `executor.worker_uid`, and set `executor.executable`.
 The recipe passes its absolute path to the transient service. The administrator
@@ -161,6 +163,9 @@ time when known, and cleanup options. Use `upload_delete` for an unbound upload.
 After resource release and evidence handoff, `execution_delete` removes the
 execution summary, all bound inputs and unpinned details together. Use it only
 when the entire execution can be removed. Pins and live receipts remain independent.
+For an ended Nix job with released resources and blocked evidence, deletion
+also discards the worker and executor copies. Use `execution_recover` instead
+if those files are needed.
 
 Defaults allow one idle hour for unbound uploads, one day after successful
 execution for details and bound lab inputs, seven days for other outcomes, and
@@ -197,11 +202,16 @@ networks, administrator-protected CIDRs and other non-public destinations.
 - `host` (default) forwards DNS through VirtualBox NAT DNS to the host resolver.
   It permits managed TCP/UDP to FakeIP addresses in `198.18.0.0/15` after host
   and administrator protections. The host resolves the final destination and
-  applies its own access rules. The router only sees the FakeIP.
+  applies its own access rules. On workstations with a local proxy, the active
+  host egress stack can route some domains directly through split DNS or
+  FakeIP rules. The router only sees the FakeIP.
 - `host-real` uses the host's real-address DNS listener on `127.0.0.1:5300`.
   Choose this for browsers or clients that require public destination addresses.
   The router filters the resolved IPv4 address. Multiple domains sharing an IP
   can limit domain recognition when the host routes a connection.
+
+For strict offline containment, use `internet=false` without published endpoints
+or isolate the lab network.
 
 For example, create a lab for a restricted browser using a configured template.
 
@@ -362,8 +372,10 @@ nix run github:hellodword/agents-misc#vm-test-submit -- \
   --apply 't: t' --timeout-seconds 3600 --evidence manifest
 ```
 
-The same workspace resumes its recorded request, optional `--override-input` bindings, optional `--apply` expression, evaluated derivation and accepted
-job even after checkout changes or an interrupted reply. Pre-created empty owner-matched `--work-dir` and `--cache-dir` directories (`0750`/`0755`/`0775`) are tightened automatically to `0700`. An expired unaccepted
+The same workspace resumes its recorded request, project, optional `--override-input`
+bindings, optional `--apply` expression, evaluated derivation and accepted job
+even after checkout changes or an interrupted reply. Omit `--smoke-project` on
+resume or supply the same absolute project path. Pre-created empty owner-matched `--work-dir` and `--cache-dir` directories (`0750`/`0755`/`0775`) are tightened automatically to `0700`. An expired unaccepted
 upload gets a new reservation for that saved derivation. A fresh workspace and
 request produce a fresh test run. `--timeout-seconds` applies in both call forms;
 0 selects the server default. Ctrl-C stops local observation while the remote
@@ -393,6 +405,9 @@ objects across uploads and backends and reserves physical bytes once per digest.
 
 The driver adapter uses the consuming project’s locked framework, node definitions,
 script checks and dependencies. Its fresh top-level derivation disables substitution.
+The worker checks the full derivation graph for sandbox exceptions. Fixed-output
+dependencies must exist in the session store or be available from trusted caches.
+Ordinary dependencies can use the host's configured substituters during the build.
 `driver-result.json` records initialization, script outcome and global timeout;
 `driver-diagnostics.json`, original output, logs and available final screenshots
 record collection quality. Diagnostics share 30 seconds across nodes before release.

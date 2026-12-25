@@ -181,7 +181,7 @@ host executable, directory, VM UUID or raw backend option.
 | `nix_job_cancel`                                    | `execution_id`; cancel and await resource release                                                                                                                                                             |
 | `execution_recover`                                 | `execution_id`, `scope` (`resources` or `evidence`); recover the original lab or Nix job and await that boundary                                                                                              |
 | `lab_extend`, `nix_job_extend`                      | `lab_id` or `execution_id`, positive `seconds`, `reason` (1..1024 bytes)                                                                                                                                      |
-| `execution_delete`                                  | `execution_id`; delete the settled summary, all bound inputs and unpinned details. Pins and live receipts remain.                                                                                             |
+| `execution_delete`                                  | `execution_id` deletes a settled execution or discards blocked Nix evidence after resource release. Pins and live receipts remain.                                                                            |
 | `execution_events`, `execution_log`                 | `execution_id`; event `cursor`/`limit` or byte `offset`/`limit` (maximum `65536` bytes). Logs return base64 `data`, `next_offset` and `eof`.                                                                  |
 | `operation_get`                                     | `operation_id`; compact durable receipt                                                                                                                                                                       |
 | `wait`                                              | `targets`, optional `wait_seconds` (`0..600`); business observation described above                                                                                                                           |
@@ -328,9 +328,11 @@ admission/control locks, with at most two controller transfers at once. Each att
 uses `tasks.evidence_timeout` (default 5m); transient failures have three total
 attempts with 1s/5s delays. Other failures retain an actionable blocker. Worker
 copies and GC roots survive until durable controller publication and manifest
-acknowledgement. Partial verified copies are reused on retry. Pending evidence is
-protected from TTL, pressure reclamation and explicit deletion; storage quotas
-still apply to new admission.
+acknowledgement. Partial verified copies are reused on retry. TTL and pressure
+reclamation protect pending evidence. Explicit deletion can discard blocked Nix
+evidence after resource release when collection and transfer are idle. The
+worker confirms removal of its copies and the executor's retained directory
+before the controller deletes bound inputs and the execution.
 
 The submission adapter preserves the consuming project's locked driver, node
 configuration and script checks. It binds `vmTestRunID` to the manifest's
@@ -379,7 +381,8 @@ params bind `worker_instance`, `task_id`, optional `session_id`, absolute UTC
 `cursor`. `GET /evidence` streams an opaque `artifact_id` bound to the same
 worker/task/session. Inventory is sealed only after resource release; it includes
 ordinary files under the adapter evidence directory, excluding links and special
-files. Release follows durable handoff acknowledgement. Unknown fields are rejected. Peer identity
+files. Release follows durable handoff acknowledgement or explicit deletion of
+blocked evidence. Unknown fields are rejected. Peer identity
 must be root or the configured worker UID; daemon streams accept only the worker
 UID. Responses are session snapshots or `{error:{code,message,details,...}}`.
 No RPC accepts executable paths, environment, PIDs, cgroup paths or sudo commands.
@@ -764,7 +767,8 @@ stderr carries aggregate progress and the workspace location.
 
 The private task workspace retains the evaluated derivation and run identity in
 `submission.json`, a derivation GC root, preparation log and, in automatic mode,
-`run.json`. Resume the same workspace to reconcile a lost submission response,
+`run.json`. An explicit `--smoke-project` must resolve to the recorded absolute
+project path. Resume the same workspace to reconcile a lost submission response,
 renew an expired unaccepted upload or retrieve the original execution. Checkout
 changes do not reevaluate a saved submission. Acceptance is journaled before its
 input GC root is released. A new test uses a new workspace/request identity.
@@ -802,9 +806,11 @@ to `URL/manifest`, then PUT its named objects. The manifest is:
 ```
 
 Cache manifests additionally bind `derivation`, `system` and `test_run_id`.
-The upload byte sum is capped at 8 GiB. Shared immutable objects are indexed by
-SHA-256; the 16 GiB input budget counts each object and pending reservation once
-across uploads. Active manifests protect their objects. Reclamation removes
+The upload byte sum is capped at 8 GiB. A manifest reserves bytes by digest
+and size. Only verified bytes enter the shared SHA-256 index. The 16 GiB input
+budget counts matching objects and live reservations once across uploads.
+Cache metadata must pass the destination filename's size and format checks on
+both upload and reuse. Active manifests protect their objects. Reclamation removes
 unreferenced retained objects in age order before admitting more unique bytes. Sizes may be zero. Repeating an
 identical manifest or object is safe; changed declarations or bytes conflict.
 The upload becomes `ready` automatically after all declared objects are durably
@@ -841,7 +847,8 @@ unbound upload, waits for them to settle and releases its reservation.
 `lab_finish` records the conclusion, collects evidence and releases resources.
 Complete lab inputs then follow the execution detail lifetime. After execution,
 resource release and evidence handoff, `execution_delete` removes the summary,
-all remaining bound inputs and unpinned details. Shared content can remain
+all remaining bound inputs and unpinned details. Deleting a released Nix job
+with blocked evidence also discards its unpublished copies. Shared content can remain
 available for reuse until unreferenced objects are reclaimed.
 
 File objects are named `blob`. Cache objects are `nix-cache-info`, Nix store hash
@@ -915,7 +922,10 @@ the controller's shared control mutex. Input staging reserves **16 GiB total** a
 at most **8 GiB per upload**; active dependencies are protected.
 
 Nix inputs use a fresh test-run identity on the top-level derivation with substitution
-disabled; dependencies keep their cache identities. Renewing an expired upload
+disabled. The worker rejects fixed-output test roots and sandbox exceptions
+anywhere in the recursive graph. Fixed outputs must be valid in the session
+store after trusted substitution with local and remote builders disabled.
+Other dependencies retain normal substitution. Renewing an expired upload
 preserves that test run and derivation. Reliable import releases upload caches
 when recovery no longer needs them. Worker evidence metadata is paged and file bytes
 stream directly over authenticated Unix HTTP from registered store outputs. The

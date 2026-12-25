@@ -4,6 +4,7 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,6 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,8 +174,12 @@ func (w *Worker) Close() {
 	w.root.Close()
 }
 func (w *Worker) command(ctx context.Context, args ...string) *exec.Cmd {
-	c := exec.CommandContext(ctx, w.cfg.Nix, args...)
-	c.Env = []string{"HOME=" + os.Getenv("HOME"), "USER=" + os.Getenv("USER"), "PATH=" + filepath.Dir(w.cfg.Nix), "NIX_CONFIG=experimental-features = nix-command flakes\n", "LC_ALL=C"}
+	return nixCommand(ctx, w.cfg.Nix, args...)
+}
+
+func nixCommand(ctx context.Context, program string, args ...string) *exec.Cmd {
+	c := exec.CommandContext(ctx, program, args...)
+	c.Env = []string{"HOME=" + os.Getenv("HOME"), "USER=" + os.Getenv("USER"), "PATH=" + filepath.Dir(program), "NIX_CONFIG=experimental-features = nix-command flakes\n", "LC_ALL=C"}
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.WaitDelay = 5 * time.Second
 	return c
@@ -232,7 +236,7 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 		allowed.ManifestDigest = a.ManifestDigest
 	case "files":
 		allowed.Cursor = a.Cursor
-	case "status", "resources", "resources_retry", "evidence", "evidence_retry", "cancel":
+	case "purge", "status", "resources", "resources_retry", "evidence", "evidence_retry", "cancel":
 	default:
 		return nil, wire.Fail("invalid_argument", "Unknown worker operation")
 	}
@@ -268,19 +272,25 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 	if !wire.IDPattern.MatchString(a.TaskID) {
 		return nil, wire.Fail("invalid_argument", "Invalid task ID")
 	}
-	if method == "start" {
-		if w.jobs[a.TaskID] == nil {
-			if old, err := w.loadJob(a.TaskID); err == nil {
-				w.jobs[a.TaskID] = old
-			}
+	j := w.jobs[a.TaskID]
+	if j == nil {
+		stored, err := w.loadJob(a.TaskID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
 		}
-		if old := w.jobs[a.TaskID]; old != nil {
-			previous, current := old.Request, a
+		j = stored
+		if j != nil && !j.CopiesReleased {
+			w.jobs[a.TaskID] = j
+		}
+	}
+	if method == "start" {
+		if j != nil {
+			previous, current := j.Request, a
 			previous.Cache, current.Cache = "", ""
 			if string(wire.JSON(previous)) != string(wire.JSON(current)) {
 				return nil, wire.Fail("request_conflict", "Worker task parameters differ")
 			}
-			return public(old), nil
+			return public(j), nil
 		}
 		if w.closing || w.active != "" {
 			return nil, wire.Fail("resource_busy", "Worker requires cleanup or is executing")
@@ -314,15 +324,6 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 		go w.run(ctx, j)
 		return public(j), nil
 	}
-	j := w.jobs[a.TaskID]
-	if j == nil {
-		if stored, err := w.loadJob(a.TaskID); err == nil {
-			j = stored
-			if !j.CopiesReleased {
-				w.jobs[a.TaskID] = j
-			}
-		}
-	}
 	if j == nil {
 		if method == "resources" || method == "resources_retry" {
 			now := time.Now().UTC()
@@ -343,9 +344,12 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 			return nil, wire.Fail("invalid_argument", "Invalid file cursor")
 		}
 		return w.filePage(a.TaskID, a.Cursor)
-	case "handoff":
+	case "handoff", "purge":
+		if method == "purge" && j.collecting {
+			return nil, wire.Fail("resource_busy", "Evidence collection is active")
+		}
 		w.mu.Unlock()
-		v, err := w.handoff(j, a.ManifestDigest)
+		v, err := w.releaseEvidence(j, a.ManifestDigest, method == "purge")
 		w.mu.Lock()
 		return v, err
 	case "extend":
@@ -387,7 +391,7 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 		w.observeLocked(j)
 		return public(j), nil
 	case "evidence", "evidence_retry":
-		if method == "evidence_retry" && j.Execution.Evidence.State == "blocked" {
+		if !j.HandoffComplete && method == "evidence_retry" && j.Execution.Evidence.State == "blocked" {
 			j.Execution.Evidence.State = "pending"
 			j.Execution.Evidence.Error = nil
 			j.Execution.Evidence.Attempts = 0
@@ -401,7 +405,7 @@ func (w *Worker) Call(method string, a Request) (any, error) {
 	}
 }
 func public(j *Job) map[string]any {
-	v := map[string]any{"state": j.State, "cleanup": j.Cleanup, "artifact_count": len(j.Files), "handoff_complete": j.HandoffComplete}
+	v := map[string]any{"state": j.State, "cleanup": j.Cleanup, "artifact_count": len(j.Files), "handoff_complete": j.HandoffComplete, "copies_released": j.CopiesReleased}
 	if j.Execution != nil {
 		// Copy under the worker mutex; JSON encoding happens after Call returns.
 		var snapshot wire.NixExecution
@@ -599,20 +603,6 @@ func (w *Worker) run(ctx context.Context, j *Job) {
 	w.mu.Unlock()
 	w.complete(j, e, interrupted)
 }
-func (w *Worker) validateDerivation(ctx context.Context, j *Job) error {
-	c := w.command(ctx, "derivation", "show", "--store", w.store(j), j.Request.Derivation)
-	var output strings.Builder
-	c.Stdout = &capped{w: &output, max: (4 << 20) + 1}
-	e := w.runClient(j, c)
-	w.processResult(j, "validate", c)
-	if e != nil {
-		return e
-	}
-	if output.Len() > 4<<20 {
-		return wire.Fail("limit_exceeded", "Derivation metadata exceeds 4 MiB")
-	}
-	return derivationPolicy([]byte(output.String()), j.Request)
-}
 
 func (w *Worker) stage(j *Job, stage string) error {
 	w.mu.Lock()
@@ -647,58 +637,6 @@ func (w *Worker) processResult(j *Job, stage string, c *exec.Cmd) {
 	w.mu.Lock()
 	j.Execution.Process = v
 	w.mu.Unlock()
-}
-func derivationPolicy(b []byte, a Request) error {
-	type metadata struct {
-		System string            `json:"system"`
-		Env    map[string]string `json:"env"`
-	}
-	var envelope struct {
-		Version     int                 `json:"version"`
-		Derivations map[string]metadata `json:"derivations"`
-	}
-	if e := json.Unmarshal(b, &envelope); e != nil {
-		return e
-	}
-	var all map[string]metadata
-	key := a.Derivation
-	if envelope.Version != 0 {
-		if envelope.Version != 4 {
-			return wire.Fail("policy_denied", "Unsupported derivation JSON version")
-		}
-		all = envelope.Derivations
-		key = filepath.Base(key)
-	} else if e := json.Unmarshal(b, &all); e != nil {
-		return e
-	}
-	v, ok := all[key]
-	features := strings.Fields(v.Env["requiredSystemFeatures"])
-	noChroot := v.Env["__noChroot"] != "" && v.Env["__noChroot"] != "0"
-	binding := v.Env["vmTestRunID"]
-	adapterVersion := v.Env["vmTestAdapterVersion"]
-	substitute, declared := v.Env["allowSubstitutes"]
-	noSubstitute := declared && substitute == ""
-	if raw := v.Env["__json"]; raw != "" {
-		var attrs struct {
-			NoChroot         bool     `json:"__noChroot"`
-			RunID            string   `json:"vmTestRunID"`
-			AdapterVersion   string   `json:"vmTestAdapterVersion"`
-			AllowSubstitutes *bool    `json:"allowSubstitutes"`
-			Features         []string `json:"requiredSystemFeatures"`
-		}
-		if e := json.Unmarshal([]byte(raw), &attrs); e != nil {
-			return e
-		}
-		noChroot = noChroot || attrs.NoChroot
-		binding = attrs.RunID
-		adapterVersion = attrs.AdapterVersion
-		noSubstitute = attrs.AllowSubstitutes != nil && !*attrs.AllowSubstitutes
-		features = append(features, attrs.Features...)
-	}
-	if !ok || binding != a.RunID || adapterVersion != "1" || !wire.IDPattern.MatchString(binding) || !noSubstitute || v.System != a.System || noChroot || !slices.Contains(features, "kvm") {
-		return wire.Fail("policy_denied", "Expected a sandboxed KVM test derivation")
-	}
-	return nil
 }
 func (w *Worker) indexFiles(j *Job) error {
 	return w.indexFilesContext(context.Background(), j)

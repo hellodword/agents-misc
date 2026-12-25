@@ -46,6 +46,7 @@ func run() int {
 	}
 	listener, err := e.Listen()
 	if err != nil {
+		e.Close()
 		slog.Error("executor socket failed", "error", err)
 		return 1
 	}
@@ -54,10 +55,12 @@ func run() int {
 	server := e.HTTPServer()
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
+	exit := 0
 	select {
 	case <-ctx.Done():
 	case err = <-served:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			exit = 1
 			slog.Error("executor serving failed", "error", err)
 		}
 	}
@@ -71,5 +74,5 @@ func run() int {
 	}
 	_ = server.Shutdown(shutdown)
 	e.Close()
-	return 0
+	return exit
 }

@@ -18,10 +18,13 @@ import (
 type evidenceClient struct {
 	id, body, hash string
 	reads          int
+	released       bool
 }
 
 func (c *evidenceClient) Call(_ context.Context, method string, _ any) (json.RawMessage, error) {
 	switch method {
+	case "purge":
+		return wire.JSON(map[string]bool{"copies_released": c.released}), nil
 	case "log":
 		return wire.JSON(map[string]any{"data": "", "next_offset": 0, "eof": true}), nil
 	case "files":
@@ -76,4 +79,17 @@ func TestVerifiedEvidenceIsImmutableAcrossHandoffRetry(t *testing.T) {
 func (c *evidenceClient) OpenArtifact(_ context.Context, _, _, _ string) (io.ReadCloser, error) {
 	c.reads++
 	return io.NopCloser(strings.NewReader(c.body)), nil
+}
+
+func TestPurgeRequiresWorkerReceipt(t *testing.T) {
+	c := &evidenceClient{}
+	b := &Backend{Client: c}
+	req := &Request{ID: wire.ID(), InstanceID: wire.ID()}
+	if _, err := b.Call(t.Context(), "purge", req); err == nil || wire.Safe(err).Code != "worker_protocol_error" {
+		t.Fatal(err)
+	}
+	c.released = true
+	if _, err := b.Call(t.Context(), "purge", req); err != nil {
+		t.Fatal(err)
+	}
 }

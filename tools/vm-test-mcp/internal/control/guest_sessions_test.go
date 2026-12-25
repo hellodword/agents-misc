@@ -248,3 +248,38 @@ func TestSessionReaperRefusesChangedVMOwnership(t *testing.T) {
 		t.Fatal(state)
 	}
 }
+
+type archiveRunner struct {
+	*sessionRunner
+	cancel           context.CancelFunc
+	archive, removed string
+}
+
+func (r *archiveRunner) RunResult(ctx context.Context, exe string, args []string, in io.Reader) (hostexec.Result, error) {
+	if args[0] == "guestcontrol" {
+		switch args[2] {
+		case "run":
+			r.archive = args[len(args)-1]
+		case "copyfrom":
+			r.cancel()
+			return hostexec.Result{}, context.Canceled
+		case "rm":
+			if _, bounded := ctx.Deadline(); ctx.Err() == nil && bounded {
+				r.removed = args[len(args)-1]
+			}
+		}
+	}
+	return r.sessionRunner.RunResult(ctx, exe, args, in)
+}
+
+func TestGuestArchiveRemovedOnCancelledCopy(t *testing.T) {
+	b, r, task, n := sessionFixture(t, false, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runner := &archiveRunner{sessionRunner: r, cancel: cancel}
+	b.Runner = runner
+	_, err := b.Action(ctx, task, n, NodeAction{Action: "file_get", Path: `C:\guest\logs`, Local: filepath.Join(t.TempDir(), "result")})
+	if err == nil || runner.archive == "" || runner.removed != runner.archive {
+		t.Fatal(err, runner.archive, runner.removed)
+	}
+}

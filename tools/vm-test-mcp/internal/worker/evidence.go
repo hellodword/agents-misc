@@ -32,7 +32,7 @@ func (r contextReader) Read(p []byte) (int, error) {
 // other jobs stay responsive while retained output is read and hashed.
 func (w *Worker) collectLocked(j *Job) {
 	e := &j.Execution.Evidence
-	if w.closing || j.collecting || j.Cleanup != "complete" || e.State != "pending" || e.NextAttempt != nil && time.Now().Before(*e.NextAttempt) {
+	if w.closing || j.HandoffComplete || j.collecting || j.Cleanup != "complete" || e.State != "pending" || e.NextAttempt != nil && time.Now().Before(*e.NextAttempt) {
 		return
 	}
 	if j.ManifestDigest != "" {

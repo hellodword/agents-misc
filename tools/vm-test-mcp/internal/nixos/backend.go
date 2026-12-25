@@ -57,6 +57,14 @@ func (b *Backend) Call(ctx context.Context, action string, t *Request) (json.Raw
 	if err != nil {
 		return nil, err
 	}
+	if action == "purge" {
+		var receipt struct {
+			CopiesReleased bool `json:"copies_released"`
+		}
+		if json.Unmarshal(raw, &receipt) != nil || !receipt.CopiesReleased {
+			return nil, wire.Fail("worker_protocol_error", "Worker did not confirm evidence removal")
+		}
+	}
 	if action == "logs" {
 		return b.workerEvidence(ctx, t, raw, false)
 	}

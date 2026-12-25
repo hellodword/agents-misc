@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -136,7 +137,7 @@ func (s *Server) targetLocked(target WaitTarget, business bool) (TargetState, er
 					state = t.nix().Evidence.State
 				}
 				out.Satisfied = t.Terminal() && state == "complete"
-				out.Manual = state == "blocked"
+				out.Manual = out.Manual || state == "blocked"
 				out.Attention = out.Manual
 			}
 		case "changed":
@@ -430,6 +431,9 @@ func (s *Server) operation(id string) (*Operation, error) {
 	}
 	var op Operation
 	if err := s.db.Load(s.ctx, "operation", id, &op); err != nil {
+		if err != sql.ErrNoRows {
+			return nil, err
+		}
 		return nil, wire.Fail("not_found", fmt.Sprintf("Operation %s not found", id))
 	}
 	return &op, nil
@@ -440,6 +444,9 @@ func (s *Server) transfer(id string) (*Transfer, error) {
 	}
 	var t Transfer
 	if err := s.db.Load(s.ctx, "transfer", id, &t); err != nil {
+		if err != sql.ErrNoRows {
+			return nil, err
+		}
 		return nil, wire.Fail("not_found", "Upload not found")
 	}
 	var err error

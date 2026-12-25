@@ -160,7 +160,6 @@ func (b *VBoxBackend) Available(ctx context.Context, kind string) (string, error
 	if !b.Config.VirtualBoxEnabled() {
 		return "virtualbox_disabled", nil
 	}
-	b.backendIdentities.Store(kind, backendIdentity{State: "unobserved", Observed: time.Now().UTC()})
 	raw, e := b.run(ctx, "--version")
 	if e != nil {
 		return "virtualbox_unavailable", e
@@ -808,6 +807,11 @@ func (b *VBoxBackend) Action(ctx context.Context, t *Task, n *Node, a NodeAction
 		e = b.copyTo(ctx, t, n, a.Local, a.Path)
 	case "file_get":
 		out := guestJoin(c.WorkDir, "archive-"+wire.ID()+".tar")
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_, _ = b.guest(cleanup, t, n, "rm", "--force", "--", out)
+		}()
 		if _, e = b.guestExec(ctx, t, n, "archive", "--path", a.Path, "--output", out); e == nil {
 			e = b.copyFrom(ctx, t, n, out, a.Local)
 		}

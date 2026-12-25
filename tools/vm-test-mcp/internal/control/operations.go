@@ -176,7 +176,7 @@ func (s *Server) query(ctx context.Context, name string, args any) (result any, 
 	case TransferGetRequest:
 		t, err := s.transfer(a.TransferID)
 		if err != nil {
-			return nil, wire.Fail("not_found", "Transfer not found")
+			return nil, err
 		}
 		v := s.transferView(t)
 		v["revision"] = s.revision("upload/" + t.ID)
@@ -265,7 +265,7 @@ func (s *Server) mutate(name string, args any, op *Operation) (any, error) {
 			return nil, e
 		}
 		if name == "execution_delete" {
-			if err := s.purge(t); err != nil {
+			if err := s.purgeDetails(t, true); err != nil {
 				return nil, err
 			}
 			if err := s.db.DeleteExecution(s.ctx, t.ID); err != nil {
@@ -280,7 +280,9 @@ func (s *Server) mutate(name string, args any, op *Operation) (any, error) {
 		queued := t.State == "queued"
 		t.State = "cancelled"
 		t.Conclusion = "inconclusive"
-		if queued {
+		if queued && t.Kind == "nixos" {
+			s.finishUndispatched(t)
+		} else if queued {
 			now := time.Now().UTC()
 			t.Ended = &now
 			if uploads := s.retainTransfers(t.ID); len(uploads) == 0 {
@@ -1110,6 +1112,9 @@ func (s *Server) media(a MediaRequest) (any, error) {
 	return result, err
 }
 func (s *Server) pendingPurge(executionID string) error {
+	if s.purging[executionID] {
+		return wire.Fail("conflict", "Execution deletion is in progress")
+	}
 	for id, x := range s.transfers {
 		if x.TaskID == executionID && s.uploading[id] != nil {
 			return wire.Fail("conflict", "An upload is still settling")
@@ -1124,11 +1129,39 @@ func (s *Server) pendingPurge(executionID string) error {
 }
 
 func (s *Server) purge(t *Task) error {
-	if !t.settled() {
+	return s.purgeDetails(t, false)
+}
+
+func (s *Server) canDiscardEvidence(t *Task) bool {
+	r := s.runtime[t.ID]
+	return t.Kind == "nixos" && t.Terminal() && t.Cleanup == "complete" && t.nixResources().Released() &&
+		t.nix().Evidence.State == "blocked" && (r == nil || !r.nixCollecting)
+}
+
+func (s *Server) purgeDetails(t *Task, explicit bool) error {
+	discard := explicit && s.canDiscardEvidence(t)
+	if !t.settled() && !discard {
 		return wire.Fail("invalid_state", "Execution, resource release and evidence handoff must be complete")
 	}
 	if err := s.pendingPurge(t.ID); err != nil {
 		return err
+	}
+	s.purging[t.ID] = true
+	defer delete(s.purging, t.ID)
+	if discard {
+		if t.nix().Dispatched && !t.nix().HandoffComplete {
+			snapshot := t.executionSnapshot()
+			s.mu.Unlock()
+			ctx, cancel := context.WithTimeout(s.ctx, s.cfg.Tasks.EvidenceTimeout.Value())
+			_, err := s.backend.Nix(ctx, "purge", snapshot)
+			cancel()
+			s.mu.Lock()
+			if err != nil {
+				return err
+			}
+		}
+		t.nix().HandoffComplete = true
+		t.nix().Evidence = wire.NixEvidence{State: "complete"}
 	}
 	delete(s.performancePending, t.ID)
 	s.mu.Unlock()

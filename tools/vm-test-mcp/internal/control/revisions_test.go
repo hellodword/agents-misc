@@ -93,7 +93,7 @@ func TestOfflineWorkerDoesNotReserveRequestOrBlockLab(t *testing.T) {
 	}
 }
 
-func TestQueuedUnsubmittedNixFailsWithoutHoldingNextLab(t *testing.T) {
+func TestQueuedNixWaitsForWorkerBeforeNextLab(t *testing.T) {
 	f := &offlineBackend{offline: true}
 	s, err := New(testConfig(t), f)
 	if err != nil {
@@ -106,12 +106,52 @@ func TestQueuedUnsubmittedNixFailsWithoutHoldingNextLab(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Start()
-	lab := createLab(t, s, "next-lab")
-	waitFor(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); v, _ := s.task(lab.ID); return v.State == "running" })
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if job.State != "failed" || job.Cleanup != "complete" || job.Started != nil {
-		t.Fatal(job)
+	op := successful(t, s, "lab_create", LabRequest{RequestID: "next-lab", Nodes: []NodeRequest{}})
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		lab, _ := s.task(op.TaskID)
+		return job.Reason == "worker_unavailable" && job.State == "queued" && job.Started == nil && lab.State == "queued"
+	})
+	f.mu.Lock()
+	f.offline = false
+	f.mu.Unlock()
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		lab, _ := s.task(op.TaskID)
+		return job.nix().Dispatched && job.Started != nil && job.Cleanup == "complete" && lab.State == "running"
+	})
+}
+
+func TestUndispatchedNixInputsAreRetained(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		f := &fakeBackend{busy: "nix_disabled"}
+		s, err := New(testConfig(t), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		job := newTask("nixos", 60)
+		input := &Transfer{ID: wire.ID(), Kind: "cache", TaskID: job.ID, State: "ready"}
+		job.nix().CacheID = input.ID
+		s.tasks = append(s.tasks, job)
+		s.transfers[input.ID] = input
+		s.persist(job, input)
+		if cancel {
+			successful(t, s, "nix_job_cancel", ExecutionChange{Change: Change{"cancel-queued"}, ExecutionID: job.ID})
+		} else {
+			s.Start()
+		}
+		waitFor(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return job.settled() && !job.nix().Dispatched && input.State == "retained"
+		})
+		var stored Transfer
+		if err := s.db.Load(t.Context(), "transfer", input.ID, &stored); err != nil || stored.State != "retained" {
+			t.Fatal(stored, err)
+		}
 	}
 }
 
@@ -446,5 +486,33 @@ func TestNixTerminalReplyPreservesConcurrentTaskTermination(t *testing.T) {
 				t.Fatal(persisted.Public(), err)
 			}
 		})
+	}
+}
+
+func TestColdRecordErrorsPreserveDurableIdentity(t *testing.T) {
+	s, err := New(testConfig(t), &fakeBackend{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	job := newTask("nixos", 60)
+	op := &Operation{ID: wire.ID(), RequestID: "retained", Tool: "lab_create", State: "succeeded"}
+	s.persist(job, op)
+	if _, err := s.db.Exec("UPDATE executions SET body='invalid'; UPDATE operations SET body='invalid'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.task(job.ID); err == nil || wire.Safe(err).Code == "not_found" {
+		t.Fatal(err)
+	}
+	if _, err := s.operation(op.ID); err == nil || wire.Safe(err).Code == "not_found" {
+		t.Fatal(err)
+	}
+	_, err = s.accept(t.Context(), op.Tool, wire.JSON(LabRequest{RequestID: op.RequestID, Nodes: []NodeRequest{}}))
+	if err == nil || wire.Safe(err).Code == "not_found" {
+		t.Fatal(err)
+	}
+	var body string
+	if err := s.db.QueryRow("SELECT body FROM operations WHERE id=?", op.ID).Scan(&body); err != nil || body != "invalid" {
+		t.Fatal(body, err)
 	}
 }

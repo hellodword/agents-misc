@@ -183,3 +183,22 @@ func TestInventorySkipsFailedDependencyBuildTreesAndCachesUsage(t *testing.T) {
 		t.Fatalf("unexpected executor description: %+v", desc)
 	}
 }
+
+func TestRecoveryPropagatesBlockedSessionWriteFailure(t *testing.T) {
+	db, err := state.OpenExecutor(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := &Executor{db: db, sessions: map[string]*runtimeSession{}}
+	s := &Session{ID: wire.ID(), WorkerInstance: wire.ID(), TaskID: wire.ID(), ExecutorInstance: wire.ID(), Resources: wire.NixResources{State: "owned"}}
+	if err := e.save(s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TRIGGER deny_recovery BEFORE UPDATE ON executor_sessions BEGIN SELECT RAISE(ABORT,'recovery write'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.recover(); err == nil {
+		t.Fatal("recovery accepted an unpersisted session")
+	}
+}

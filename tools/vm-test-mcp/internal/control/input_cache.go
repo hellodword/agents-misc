@@ -65,7 +65,10 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 		}
 		requested[item.SHA256] = item.Size
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT sha256,size FROM input_objects")
+	rows, err := s.db.QueryContext(ctx, `SELECT sha256,size,1 FROM input_objects
+ UNION ALL SELECT DISTINCT x.expected_sha256,x.expected_size,0 FROM transfer_objects x
+ JOIN transfers t ON t.id=x.transfer_id WHERE t.state IN ('open','settling') AND x.body IS NULL
+ AND NOT EXISTS(SELECT 1 FROM input_objects o WHERE o.sha256=x.expected_sha256 AND o.size=x.expected_size)`)
 	if err != nil {
 		return err
 	}
@@ -76,16 +79,18 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 	for rows.Next() {
 		var hash string
 		var size int64
-		if err = rows.Scan(&hash, &size); err != nil {
+		var verified bool
+		if err = rows.Scan(&hash, &size, &verified); err != nil {
 			break
 		}
 		used += size
 		if want, ok := requested[hash]; ok {
-			if want != size {
+			if want == size {
+				extra -= size
+			} else if verified {
 				err = wire.Fail("integrity_mismatch", "Input digest has a different recorded size")
 				break
 			}
-			extra -= size
 		}
 	}
 	if err == nil {
@@ -103,7 +108,7 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 	rows, err = s.db.QueryContext(ctx, `SELECT sha256,size FROM input_objects o WHERE NOT EXISTS(
 	 SELECT 1 FROM transfer_objects x JOIN transfers t ON t.id=x.transfer_id
 	 LEFT JOIN executions e ON e.id=t.task_id
-	 WHERE x.expected_sha256=o.sha256 AND (t.state<>'retained' OR COALESCE(e.settled,0)=0)) ORDER BY updated,sha256`)
+	 WHERE x.expected_sha256=o.sha256 AND x.expected_size=o.size AND (t.state<>'retained' OR COALESCE(e.settled,0)=0)) ORDER BY updated,sha256`)
 	if err != nil {
 		return err
 	}
@@ -185,23 +190,66 @@ func (s *Server) reserveInputSpace(ctx context.Context, items []wire.UploadObjec
 }
 
 func (s *Server) reuseInputObjects(ctx context.Context, t *Transfer) error {
-	if err := s.db.ReuseInputObjects(ctx, t.ID); err != nil {
+	if t.State != "open" {
+		return nil
+	}
+	objects, err := s.db.reusableObjects(ctx, t.ID)
+	if err != nil || len(objects) == 0 {
 		return err
 	}
-	objects, size, err := s.db.TransferObjects(ctx, t.ID)
-	if err == nil {
-		t.Objects, t.Bytes = objects, size
+	// The open manifest protects each matching digest while metadata is read.
+	if t.Kind == "cache" {
+		s.mu.Unlock()
+		err = s.validateCachedMetadata(ctx, objects)
+		s.mu.Lock()
+		if err != nil {
+			return err
+		}
+		if err := s.uploadAllowed(t); err != nil {
+			if t.State == "ready" {
+				return nil
+			}
+			return err
+		}
 	}
-	return err
+	if err := s.db.reuseObjects(ctx, t.ID, objects); err != nil {
+		return err
+	}
+	for name, o := range objects {
+		if _, ok := t.Objects[name]; !ok {
+			t.Objects[name] = o
+			t.Bytes += o.Size
+		}
+	}
+	return nil
 }
 
-// An interrupted publication can leave a file without an index entry. An index
-// entry whose bytes were lost becomes a reservation and can be uploaded again.
+func (s *Server) validateCachedMetadata(ctx context.Context, objects map[string]Object) error {
+	for name, o := range objects {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if limit := cacheMetadataLimit(name); limit != 0 {
+			data, err := s.root.Read(o.File, limit)
+			if err != nil {
+				return err
+			}
+			if err := validateCacheMetadata(name, data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) recoverInputObjects(ctx context.Context) error {
 	if err := s.root.MkdirAll("input-objects", 0700); err != nil {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT sha256,body FROM input_objects WHERE body IS NOT NULL")
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM input_objects WHERE body IS NULL"); err != nil {
+		return err
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT sha256,body FROM input_objects")
 	if err != nil {
 		return err
 	}
@@ -245,7 +293,7 @@ func (s *Server) recoverInputObjects(ctx context.Context) error {
 	}
 	for _, hash := range missing {
 		if err = s.db.transaction(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, "UPDATE input_objects SET body=NULL WHERE sha256=?", hash); err != nil {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM input_objects WHERE sha256=?", hash); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, "UPDATE transfer_objects SET body=NULL WHERE expected_sha256=?", hash)

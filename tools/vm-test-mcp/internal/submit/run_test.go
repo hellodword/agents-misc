@@ -322,6 +322,11 @@ func TestSmokeUsesNixProjectResolution(t *testing.T) {
 	if _, err := Run(context.Background(), options); err != nil {
 		t.Fatal(err)
 	}
+	var record runRecord
+	data, err := os.ReadFile(filepath.Join(options.WorkDir, "run.json"))
+	if err != nil || json.Unmarshal(data, &record) != nil || record.SmokeProject != options.SmokeProject {
+		t.Fatal(record.SmokeProject, err)
+	}
 	if data, err := os.ReadFile(trace); err != nil || string(data) != "flake\neval\nbuild\npath-info\ncopy\n" {
 		t.Fatal(string(data), err)
 	}
@@ -475,4 +480,35 @@ func fakeNix(t *testing.T, dir string, meta Metadata) (string, string) {
 		t.Fatal(err)
 	}
 	return exe, trace
+}
+
+func TestDownloadCheckpointsAndCancellation(t *testing.T) {
+	for _, cancelAfter := range []int{1, 0} {
+		ctx, cancel := context.WithCancel(t.Context())
+		d := evidenceDownload{State: "pending", Files: make([]evidenceFile, 1000)}
+		var checkpoints []string
+		save := func() error {
+			checkpoints = append(checkpoints, d.State)
+			return nil
+		}
+		count := 0
+		err := d.download(ctx, io.Discard, save, func(*evidenceFile) error {
+			count++
+			if count == cancelAfter {
+				cancel()
+			}
+			return nil
+		})
+		cancel()
+		if cancelAfter == 1 {
+			if err != context.Canceled || ExitCode(err) == 0 || count != 1 || d.Files[0].State != "complete" || d.State != "pending" {
+				t.Fatal(err, count, d.State, d.Files[0])
+			}
+		} else if err != nil || count != len(d.Files) || d.State != "complete" {
+			t.Fatal(err, count, d.State)
+		}
+		if !slices.Equal(checkpoints, []string{"pending", d.State}) {
+			t.Fatal(checkpoints)
+		}
+	}
 }

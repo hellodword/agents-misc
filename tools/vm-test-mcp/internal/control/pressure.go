@@ -2,6 +2,7 @@ package control
 
 import (
 	"os"
+	"path/filepath"
 )
 
 // Executions and evidence whose summaries have expired participate in the same
@@ -35,23 +36,42 @@ func (s *Server) reclaimPressure() error {
 	if scanErr != nil {
 		return scanErr
 	}
+	used, err := s.evidenceUsage()
+	if err != nil || used <= s.cfg.Storage.LowWaterBytes {
+		return err
+	}
 	for _, c := range candidates {
 		if c.kind == "execution" {
+			before, err := s.executionBytes(c.id, map[[2]uint64]bool{})
+			if err != nil {
+				return err
+			}
 			s.mu.Lock()
-			t, loadErr := s.task(c.id)
-			if loadErr == nil && s.performancePending[c.id].IsZero() {
+			t, err := s.task(c.id)
+			if err == nil && !s.performancePending[c.id].IsZero() {
+				s.mu.Unlock()
+				continue
+			}
+			if err == nil {
 				err = s.purge(t)
 			}
 			s.mu.Unlock()
-			if loadErr != nil {
-				return loadErr
+			if err != nil {
+				return err
 			}
+			after, err := directoryBytes(filepath.Join(s.root.Path, "tasks", c.id), true, map[[2]uint64]bool{})
+			if err != nil {
+				return err
+			}
+			used -= before - after
 		} else {
 			s.evidenceMu.Lock()
 			a, loadErr := s.db.evidence(s.ctx, c.id)
 			if loadErr == nil && !a.Pinned {
 				err = s.root.Remove(a.Path)
-				if os.IsNotExist(err) {
+				if err == nil {
+					used -= a.Size
+				} else if os.IsNotExist(err) {
 					err = nil
 				}
 				if err == nil {
@@ -63,12 +83,11 @@ func (s *Server) reclaimPressure() error {
 		if err != nil {
 			return err
 		}
-		used, err := s.evidenceUsage()
-		if err != nil {
-			return err
-		}
 		if used <= s.cfg.Storage.LowWaterBytes {
-			return nil
+			used, err = s.evidenceUsage()
+			if err != nil || used <= s.cfg.Storage.LowWaterBytes {
+				return err
+			}
 		}
 	}
 	return nil

@@ -70,6 +70,10 @@ func TestNixRecoverySeparatesResourcesEvidenceAndQueue(t *testing.T) {
 	if err != nil || wait.Reason != "attention" || len(wait.Continue) != 0 || !wait.Targets[0].Manual {
 		t.Fatal(wait, err)
 	}
+	wait, err = s.wait(context.Background(), WaitRequest{Targets: []WaitTarget{{Kind: "nix_job", ID: job.ID, Condition: "evidence_complete"}}}, time.Second)
+	if err != nil || wait.Reason != "attention" || !wait.Targets[0].Manual || wait.Targets[0].Satisfied {
+		t.Fatal(wait, err)
+	}
 	op := successful(t, s, "lab_create", LabRequest{RequestID: "after-blocked-nix", Nodes: []NodeRequest{}})
 	queued := op.Result.(map[string]any)["id"].(string)
 	s.mu.Lock()
@@ -112,5 +116,94 @@ func TestNixRecoverySeparatesResourcesEvidenceAndQueue(t *testing.T) {
 		if !reflect.DeepEqual(observation[scope], view[scope]) {
 			t.Fatalf("public %s differs after recovery: execution=%v current=%v", scope, observation[scope], view[scope])
 		}
+	}
+}
+
+type purgeBackend struct {
+	fakeBackend
+	entered chan string
+	release chan error
+}
+
+func (b *purgeBackend) Nix(ctx context.Context, method string, t *Task) (json.RawMessage, error) {
+	if method != "purge" {
+		return b.fakeBackend.Nix(ctx, method, t)
+	}
+	b.entered <- t.ID
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case err := <-b.release:
+		return nil, err
+	}
+}
+
+func TestDeleteBlockedNixEvidenceRequiresWorkerRelease(t *testing.T) {
+	b := &purgeBackend{entered: make(chan string, 1), release: make(chan error, 1)}
+	s, err := New(testConfig(t), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	job := newTask("nixos", 60)
+	now := time.Now().UTC()
+	job.State, job.Cleanup, job.Ended = "finished", "complete", &now
+	job.nix().Dispatched = true
+	job.nix().NixExecution = &wire.NixExecution{Resources: wire.NixResources{State: "released"}}
+	job.nix().Evidence = wire.NixEvidence{State: "blocked", Error: nixLifecycleError(job, "evidence", wire.Fail("quota_exceeded", "full"))}
+	input := &Transfer{ID: wire.ID(), Kind: "cache", TaskID: job.ID, State: "retained"}
+	job.nix().CacheID = input.ID
+	s.tasks = append(s.tasks, job)
+	s.transfers[input.ID] = input
+	s.persist(job, input)
+	s.storageBlocked = true
+	s.applyNixResources(job, nil, context.DeadlineExceeded)
+	if job.Cleanup != "complete" || !job.nixResources().Released() || !s.retention(input).CanDelete {
+		t.Fatal(job)
+	}
+	if err := s.purge(job); err == nil {
+		t.Fatal("automatic reclamation discarded blocked evidence")
+	}
+	r := s.nixRuntime(job)
+	r.nixCollecting = true
+	if err := s.purgeDetails(job, true); err == nil {
+		t.Fatal("deleted active evidence transfer")
+	}
+	r.nixCollecting = false
+	b.release <- io.ErrUnexpectedEOF
+	op := operation(t, s, "execution_delete", ExecutionChange{Change: Change{"first"}, ExecutionID: job.ID})
+	if op.State != "failed" || <-b.entered != job.ID || job.Purged || s.transfers[input.ID] == nil {
+		t.Fatal(op, job)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.mutate("execution_delete", TaskChange{TaskID: TaskID{job.ID}}, &Operation{})
+		result <- err
+	}()
+	if id := <-b.entered; id != job.ID {
+		t.Fatal(id)
+	}
+	s.mu.Lock()
+	s.nixLifecycleLocked()
+	purging := s.purging[job.ID] && !r.nixCollecting
+	s.mu.Unlock()
+	b.release <- nil
+	if !purging {
+		t.Fatal("evidence recovery raced with deletion")
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	s.releaseNix(job, true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyNixResources(job, nil, io.ErrClosedPipe)
+	s.save(job)
+	if len(s.tasks) != 0 || s.runtime[job.ID] != nil || s.transfers[input.ID] != nil {
+		t.Fatal("deleted execution remains live")
+	}
+	var count int
+	if err := s.db.QueryRow("SELECT (SELECT COUNT(*) FROM executions WHERE id=?)+(SELECT COUNT(*) FROM transfers WHERE task_id=?)", job.ID, job.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatal(count, err)
 	}
 }

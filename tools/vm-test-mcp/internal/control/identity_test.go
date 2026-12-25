@@ -1,10 +1,13 @@
 package control
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/config"
+	"github.com/hellodword/agents-misc/vm-test-mcp/internal/nixos"
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
@@ -35,5 +38,41 @@ func TestCloneIdentityBindsResolvedSnapshotAndEffectiveHardware(t *testing.T) {
 		if strings.Contains(text, private) {
 			t.Fatal("identity disclosed private metadata")
 		}
+	}
+}
+
+type probeClient struct {
+	nixos.Client
+	instance string
+	entered  chan struct{}
+}
+
+func (p *probeClient) Call(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+	if ctx.Done() != nil {
+		close(p.entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return wire.JSON(map[string]any{"instance_id": p.instance, "build": wire.Identity(), "executor": map[string]bool{"ready": true}}), nil
+}
+
+func TestConcurrentProbePreservesWorkerIdentity(t *testing.T) {
+	client := &probeClient{instance: wire.ID(), entered: make(chan struct{})}
+	b := &Backends{VBoxBackend: &VBoxBackend{}, NixBackend: &nixos.Backend{Client: client}}
+	if reason, err := b.Available(context.Background(), "nixos"); err != nil || reason != "" {
+		t.Fatal(reason, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = b.Available(ctx, "nixos")
+	}()
+	<-client.entered
+	during := b.WorkerInstance()
+	cancel()
+	<-done
+	if during != client.instance || b.WorkerInstance() != client.instance {
+		t.Fatal("worker observation lost during probe", during, b.WorkerInstance())
 	}
 }

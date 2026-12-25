@@ -29,3 +29,10 @@ func TestStrictMessages(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestJSONPreservesCommandsAndURLs(t *testing.T) {
+	message := "cat <input >output && curl https://example.org/?a=1&b=2"
+	if got := string(JSON(message)); got != `"`+message+`"` {
+		t.Fatal(got)
+	}
+}

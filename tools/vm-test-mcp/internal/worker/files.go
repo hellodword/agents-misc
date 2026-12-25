@@ -22,7 +22,7 @@ func (w *Worker) serveArtifact(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.mu.Lock()
 	var f File
-	err := w.db.QueryRowContext(r.Context(), "SELECT root,relative,size,sha256 FROM worker_files WHERE id=? AND task_id=?", id, job).Scan(&f.Root, &f.Relative, &f.Size, &f.SHA256)
+	err := w.db.QueryRowContext(r.Context(), "SELECT root,relative,size,sha256 FROM worker_files WHERE id=? AND task_id=? AND EXISTS(SELECT 1 FROM worker_jobs j WHERE j.id=worker_files.task_id AND j.handoff_complete=0)", id, job).Scan(&f.Root, &f.Relative, &f.Size, &f.SHA256)
 	var root *os.Root
 	var file *os.File
 	if err == nil {
