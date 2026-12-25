@@ -26,7 +26,12 @@ const CHANGE_ROW_KEYS = [
   {
     label: "Enum",
     rowKey: "enum",
-    kinds: new Set(["enum_values_added", "enum_values_removed"]),
+    kinds: new Set([
+      "enum_constraint_added",
+      "enum_constraint_removed",
+      "enum_values_added",
+      "enum_values_removed",
+    ]),
   },
   {
     label: "Required",
@@ -196,7 +201,7 @@ export function buildSchemaDiff(fromVersion, toVersion, fromFields, toFields) {
   const changes = [];
   const allPaths = Array.from(
     new Set([...before.keys(), ...after.keys()]),
-  ).sort((left, right) => left.localeCompare(right));
+  ).sort();
 
   for (const path of allPaths) {
     const left = before.get(path);
@@ -260,8 +265,10 @@ export function buildSchemaDiff(fromVersion, toVersion, fromFields, toFields) {
       .sort(compareStableValues);
     if (removedEnum.length > 0) {
       changes.push({
-        kind: "enum_values_removed",
-        category: "breakingLike",
+        kind: rightEnum.size
+          ? "enum_values_removed"
+          : "enum_constraint_removed",
+        category: rightEnum.size ? "breakingLike" : "compatible",
         path,
         values: removedEnum,
       });
@@ -273,8 +280,8 @@ export function buildSchemaDiff(fromVersion, toVersion, fromFields, toFields) {
       .sort(compareStableValues);
     if (addedEnum.length > 0) {
       changes.push({
-        kind: "enum_values_added",
-        category: "compatible",
+        kind: leftEnum.size ? "enum_values_added" : "enum_constraint_added",
+        category: leftEnum.size ? "compatible" : "breakingLike",
         path,
         values: addedEnum,
       });

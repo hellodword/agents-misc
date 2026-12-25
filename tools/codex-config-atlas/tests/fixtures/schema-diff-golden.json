@@ -17,6 +17,44 @@
   ],
   "diffCases": [
     {
+      "name": "adding-and-removing-enum-constraints",
+      "from": "1.0.0",
+      "to": "1.1.0",
+      "fromFields": [
+        { "path": "service_tier", "enum": ["flex", "fast"] },
+        { "path": "mode", "enum": [] }
+      ],
+      "toFields": [
+        { "path": "service_tier" },
+        { "path": "mode", "enum": ["auto"] }
+      ],
+      "expected": {
+        "from": "1.0.0",
+        "to": "1.1.0",
+        "summary": {
+          "breakingLike": 1,
+          "review": 0,
+          "behavior": 0,
+          "compatible": 1,
+          "documentation": 0
+        },
+        "changes": [
+          {
+            "kind": "enum_constraint_added",
+            "category": "breakingLike",
+            "path": "mode",
+            "values": ["auto"]
+          },
+          {
+            "kind": "enum_constraint_removed",
+            "category": "compatible",
+            "path": "service_tier",
+            "values": ["fast", "flex"]
+          }
+        ]
+      }
+    },
+    {
       "name": "object-array-and-primitive-enum-values",
       "from": "1.0.0",
       "to": "1.1.0",

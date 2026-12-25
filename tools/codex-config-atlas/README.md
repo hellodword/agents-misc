@@ -80,7 +80,7 @@ nix run .#codex-config-atlas -- gen-toml --schemas tools/codex-config-atlas/sche
 
 The CLI exposes these subcommands:
 
-- `current`: print the latest version in `schemas/manifest.json`, injected by Nix.
+- `current`: print the current Codex version.
 - `sync-releases`: paginate upstream GitHub Releases, filter stable `rust-v<major>.<minor>.<patch>` releases, preflight each candidate schema, and sync missing versions progressively.
 - `sync-schema`: fetch, preflight, and register one explicit upstream version.
 - `check-registry`: validate manifest ordering, metadata, paths, and hashes.
@@ -90,11 +90,20 @@ The CLI exposes these subcommands:
 - `build-data`: internal Nix build helper generating normalized version payloads.
 - `build-site`: internal Nix build helper combining tracked Web assets with generated data.
 
+`current`, `check-registry`, and `build-data` accept `--schemas <directory>` or
+`--repo <root>` to select a registry. They use its latest manifest entry unless
+you supply `--current-version`. With no registry selected, the packaged
+`current` command prints the version bundled by Nix.
+
 Machine-readable output and generated content are written to stdout or the
 requested `--out` path. Diagnostics are written to stderr and failures return a
 non-zero exit status. `sync-releases` and `sync-schema` are the only commands
 that access the network; both honor an optional `GITHUB_TOKEN` or `GH_TOKEN`
 strictly for `api.github.com` requests.
+
+Schema diffs classify a new enum constraint as breaking-like and its removal as
+compatible. When both versions constrain the field, removing allowed values
+is breaking-like and adding values is compatible.
 
 Schema diffs omit a `profiles.<name>.<path>` event only when the corresponding
 `<path>` event has the same semantic change. Profile-only changes and profile
@@ -121,9 +130,8 @@ mentioned only in prose is preserved as prose, not inferred as a schema default.
 Choose one union alternative, replace placeholders, and enable the fields you
 need. Object alternatives replace the corresponding scalar assignment. TOML
 cannot encode `null`: leave these keys omitted to preserve their default.
-Recursive references are documented at the recursion boundary instead of being
-expanded indefinitely. The existing `default` and `reference` modes retain their
-previous behavior.
+Recursive references are documented at the recursion boundary. All three TOML
+modes quote property names containing dots or other TOML syntax.
 
 `build-data` writes `versions/<version>/example.toml` for every registered
 version. The site's **配置示例** view previews the complete file by default
@@ -157,6 +165,10 @@ Or register one explicit upstream version:
 ```bash
 nix run .#codex-config-atlas -- sync-schema --schemas tools/codex-config-atlas/schemas --version 0.148.0 --intent-to-add
 ```
+
+Sync commands serialize registry updates using a sibling lock file
+(`.schemas.lock` for the standard registry). Keep the file in place so concurrent
+writers use the same lock across directory replacements.
 
 Each candidate schema is preflight-checked (normalization, TOML determinism,
 opt-in example generation, and neighbor diffs) before replacing `schemas/`. If an
@@ -243,10 +255,10 @@ Keep the schema registry unchanged while running reproducibility checks.
 - Sync timeout, size, tag, commit, hash, path, JSON, or provenance failure:
   correct the explicit version/expectation or upstream record and retry. The
   installed registry tree remains byte-identical.
-- Interrupted or failed installation: preserve the sibling backup path printed
-  by the command. The tool restores the previous tree automatically; if that
-  restoration fails, verify the candidate and backup before moving the exact
-  backup into place.
+- Installation uses atomic directory exchange where supported. The portable
+  fallback briefly moves the target to a sibling backup and restores it if
+  installation fails. If restoration fails, verify the reported backup before
+  moving it into place.
 - Cross-language golden mismatch: fix the shared normalization semantics, not
   one language's expected output. Run the tests check before regenerating data.
 - TOML output changes with input order: treat it as a determinism bug. Keep the

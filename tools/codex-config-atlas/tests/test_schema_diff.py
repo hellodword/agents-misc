@@ -9,8 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codex_config_atlas.cli import main as cli_main
+from codex_config_atlas.defaults_diff import build_defaults_diff
 from codex_config_atlas.json_value import canonical_json_key
-from codex_config_atlas.schema_diff import build_schema_diff
+from codex_config_atlas.schema_diff import (
+    build_schema_diff,
+    render_schema_diff_markdown,
+)
 
 MISSING = object()
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "schema-diff-golden.json"
@@ -36,6 +40,30 @@ def field(
         "deprecated": False,
         "additionalPropertiesMode": None,
     }
+
+
+class DefaultsDiffTests(unittest.TestCase):
+    def test_distinguishes_json_booleans_from_numbers(self) -> None:
+        for before, after in [(False, 0), (True, 1), ({"x": [0]}, {"x": [False]})]:
+            with self.subTest(before=before, after=after):
+                payload = build_defaults_diff(
+                    "1",
+                    "2",
+                    [{"path": "setting", "value": before}],
+                    [{"path": "setting", "value": after}],
+                )
+                self.assertEqual(
+                    payload["changes"],
+                    [
+                        {
+                            "path": "setting",
+                            "kind": "default_changed",
+                            "from": before,
+                            "to": after,
+                        }
+                    ],
+                )
+                self.assertEqual(payload["summary"]["changed"], 1)
 
 
 class SchemaDiffProfileDeduplicationTests(unittest.TestCase):
@@ -185,6 +213,21 @@ class SchemaDiffRequiredStateTests(unittest.TestCase):
 
 
 class SchemaDiffGoldenTests(unittest.TestCase):
+    def test_enum_constraint_markdown(self) -> None:
+        open_field = field("service_tier")
+        del open_field["enum"]
+        limited = {**open_field, "enum": ["fast", "flex"]}
+        for before, after, section, action in (
+            (limited, open_field, "Compatible", "removed"),
+            (open_field, limited, "Breaking-like", "added"),
+        ):
+            with self.subTest(action=action):
+                payload = build_schema_diff("1", "2", [before], [after])
+                text = render_schema_diff_markdown(payload)
+                self.assertIn(f"## {section}", text)
+                self.assertIn(f"Enum constraint {action}: `service_tier`", text)
+                self.assertIn('`"fast", "flex"`', text)
+
     def test_canonical_json_keys_and_diff_payloads(self) -> None:
         fixture = json.loads(GOLDEN_PATH.read_text())
 

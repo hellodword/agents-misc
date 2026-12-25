@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .json_value import canonical_json_key
+
 
 def _index_defaults(defaults: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {item["path"]: item for item in defaults}
@@ -41,7 +43,7 @@ def build_defaults_diff(
                 }
             )
             continue
-        if before["value"] != after["value"]:
+        if canonical_json_key(before["value"]) != canonical_json_key(after["value"]):
             changes.append(
                 {
                     "kind": "default_changed",

@@ -163,6 +163,27 @@ test("matches the shared canonical JSON and schema diff golden cases", () => {
   assert.deepEqual(after[0].enum, originalAfterEnum);
 });
 
+test("renders both directions of an enum constraint change", () => {
+  const path = "service_tier";
+  const limited = field(path, { enum: ["fast", "flex"] });
+  const open = field(path);
+  delete open.enum;
+  const values = '"fast", "flex"';
+  for (const [beforeField, afterField, before, after] of [
+    [limited, open, values, "-"],
+    [open, limited, "-", values],
+  ]) {
+    const { changes } = buildSchemaDiff("1", "2", [beforeField], [afterField]);
+    assert.deepEqual(changedFieldRows(changes), [
+      { label: "Enum", rowKey: "enum" },
+    ]);
+    assert.equal(
+      formatDeveloperDiff([{ path, beforeField, afterField, changes }]),
+      `# 变更\n- ${path}\n-   Enum: ${before}\n+ ${path}\n+   Enum: ${after}`,
+    );
+  }
+});
+
 test("formats the developer-console diff contract", () => {
   const oldLogDescription =
     "Directory where Codex writes log files, for example `codex-tui.log`. Defaults to `$CODEX_HOME/log`.";

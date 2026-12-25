@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import re
 import shutil
@@ -9,7 +10,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -53,6 +55,7 @@ from .upstream import (
 )
 
 GLOBAL_OPTION_NAMES = {
+    "--packaged-version",
     "--current-version",
     "--current-tag",
     "--min-version",
@@ -68,9 +71,16 @@ class _EscalationReportedError(RuntimeError):
 
 
 def _add_shared_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--packaged-version", help=argparse.SUPPRESS)
     parser.add_argument("--current-version")
     parser.add_argument("--current-tag")
     parser.add_argument("--min-version", default="0.129.0")
+
+
+def _add_registry_options(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    target = parser.add_mutually_exclusive_group(required=required)
+    target.add_argument("--schemas")
+    target.add_argument("--repo")
 
 
 def _normalize_global_args(argv: list[str]) -> list[str]:
@@ -255,6 +265,14 @@ def _write_schema_file(path: Path, schema_bytes: bytes) -> None:
     path.write_bytes(schema_bytes)
 
 
+@contextmanager
+def _registry_lock(schemas_dir: Path) -> Iterator[None]:
+    lock_path = schemas_dir.with_name(f".{schemas_dir.name}.lock")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _sync_single_version(
     schemas_dir: Path,
     version: str,
@@ -273,9 +291,10 @@ def _sync_single_version(
     if max_bytes <= 0:
         raise ValueError("--max-bytes must be greater than zero")
 
-    if schemas_dir.exists():
-        installed_manifest = load_manifest(schemas_dir, min_version=min_version)
-        validate_manifest(schemas_dir, installed_manifest, min_version=min_version)
+    with _registry_lock(schemas_dir):
+        if schemas_dir.exists():
+            installed_manifest = load_manifest(schemas_dir, min_version=min_version)
+            validate_manifest(schemas_dir, installed_manifest, min_version=min_version)
 
     tag = tag_for_version(version)
     commit_sha = resolved_commit or _resolve_tag_commit(
@@ -288,7 +307,6 @@ def _sync_single_version(
                 f"resolved commit mismatch for {tag}: {commit_sha} != {expected_commit}"
             )
 
-    url = schema_url_for_commit(commit_sha)
     schema_bytes = _fetch_schema(
         commit_sha, timeout_seconds=timeout_seconds, max_bytes=max_bytes
     )
@@ -304,6 +322,29 @@ def _sync_single_version(
     if not isinstance(schema, dict):
         raise ValueError(f"downloaded schema root must be an object for {version}")
 
+    with _registry_lock(schemas_dir):
+        return _install_schema(
+            schemas_dir,
+            version,
+            schema_bytes,
+            commit_sha=commit_sha,
+            schema_sha=schema_sha,
+            min_version=min_version,
+            intent_to_add=intent_to_add,
+        )
+
+
+def _install_schema(
+    schemas_dir: Path,
+    version: str,
+    schema_bytes: bytes,
+    *,
+    commit_sha: str,
+    schema_sha: str,
+    min_version: str,
+    intent_to_add: bool,
+) -> Path | None:
+    tag = tag_for_version(version)
     candidate = Path(
         tempfile.mkdtemp(prefix=f".{schemas_dir.name}-sync-", dir=schemas_dir.parent)
     )
@@ -342,7 +383,7 @@ def _sync_single_version(
             "version": version,
             "tag": tag,
             "commitSha": commit_sha,
-            "schemaUrl": url,
+            "schemaUrl": schema_url_for_commit(commit_sha),
             "schemaFile": SCHEMA_FILE_IN_UPSTREAM,
             "schemaSha256": schema_sha,
             "fetchedAt": fetched_at,
@@ -375,25 +416,23 @@ def _sync_single_version(
     return retained_old
 
 
-def _default_current_version(schemas_dir: Path, min_version: str) -> str | None:
-    if not schemas_dir.exists():
-        return None
-    manifest = load_manifest(schemas_dir, min_version=min_version)
-    versions = manifest.get("versions") or []
-    if not versions:
-        return None
-    return str(versions[-1]["version"])
+def _current_version(args: argparse.Namespace) -> str | None:
+    if args.current_version:
+        return args.current_version
+    if args.command in {"current", "check-registry", "build-data"} and (
+        args.schemas or args.repo
+    ):
+        manifest = load_manifest(_schemas_dir_from_args(args))
+        if not manifest["versions"]:
+            raise ValueError(f"{args.command} requires a non-empty manifest")
+        return manifest["versions"][-1]["version"]
+    return args.packaged_version
 
 
 def _handle_current(args: argparse.Namespace) -> int:
-    current = args.current_version
-    if not current and getattr(args, "schemas", None):
-        current = _default_current_version(
-            Path(args.schemas).resolve(), args.min_version
-        )
-    if not current:
-        raise ValueError("--current-version or --schemas is required for current")
-    sys.stdout.write(f"{current}\n")
+    if not args.current_version:
+        raise ValueError("current requires --current-version, --schemas or --repo")
+    sys.stdout.write(f"{args.current_version}\n")
     return 0
 
 
@@ -504,19 +543,16 @@ def _handle_sync_releases(args: argparse.Namespace) -> int:
 
 
 def _handle_check_registry(args: argparse.Namespace) -> int:
-    schemas_dir = Path(args.schemas).resolve()
+    schemas_dir = _schemas_dir_from_args(args)
     manifest = load_manifest(schemas_dir, min_version=args.min_version)
-    current = args.current_version or _default_current_version(
-        schemas_dir, args.min_version
-    )
     validate_manifest(
         schemas_dir,
         manifest,
-        current_version=current,
+        current_version=args.current_version,
         min_version=args.min_version,
     )
     sys.stdout.write(
-        f"registry ok: {len(manifest['versions'])} versions, current={current}\n"
+        f"registry ok: {len(manifest['versions'])} versions, current={args.current_version}\n"
     )
     return 0
 
@@ -598,17 +634,9 @@ def _handle_diff_defaults(args: argparse.Namespace) -> int:
 
 
 def _handle_build_data(args: argparse.Namespace) -> int:
-    schemas_dir = Path(args.schemas).resolve()
-    current = args.current_version or _default_current_version(
-        schemas_dir, args.min_version
-    )
-    if not current:
-        raise ValueError(
-            "build-data requires --current-version or a non-empty manifest"
-        )
     build_data(
-        schemas_dir=schemas_dir,
-        current_version=current,
+        schemas_dir=_schemas_dir_from_args(args),
+        current_version=args.current_version,
         min_version=args.min_version,
         out_dir=Path(args.out).resolve(),
     )
@@ -633,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     current = subparsers.add_parser(
         "current", help="Print the latest registered Codex version"
     )
-    current.add_argument("--schemas")
+    _add_registry_options(current, required=False)
     current.set_defaults(handler=_handle_current)
 
     sync_releases = subparsers.add_parser(
@@ -672,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
         "check-registry",
         help="Validate manifest ordering, metadata, and SHA-256 hashes",
     )
-    check_registry.add_argument("--schemas", required=True)
+    _add_registry_options(check_registry, required=True)
     check_registry.set_defaults(handler=_handle_check_registry)
 
     gen_toml = subparsers.add_parser(
@@ -713,7 +741,7 @@ def build_parser() -> argparse.ArgumentParser:
             "the working tree"
         ),
     )
-    build_data_parser.add_argument("--schemas", required=True)
+    _add_registry_options(build_data_parser, required=True)
     build_data_parser.add_argument("--out", required=True)
     build_data_parser.set_defaults(handler=_handle_build_data)
 
@@ -736,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
             list(argv if argv is not None else sys.argv[1:])
         )
         args = parser.parse_args(parse_argv)
+        args.current_version = _current_version(args)
         if args.current_tag and args.current_version:
             expected_tag = tag_for_version(args.current_version)
             if args.current_tag != expected_tag:

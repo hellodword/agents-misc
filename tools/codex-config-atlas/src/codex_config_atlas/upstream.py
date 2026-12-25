@@ -131,7 +131,7 @@ def list_upstream_stable_versions(
 ) -> list[str]:
     min_parsed = parse_version(min_version)
     discovered: set[str] = set()
-    settled_pages = 0
+    known = known_versions or set()
 
     for page in range(1, MAX_RELEASES_PAGES + 1):
         url = f"{GITHUB_RELEASES_URL}?per_page={RELEASES_PER_PAGE}&page={page}"
@@ -139,8 +139,8 @@ def list_upstream_stable_versions(
         if not items:
             break
 
-        page_new_supported = 0
-        page_known_or_older = 0
+        supported: set[str] = set()
+        below_minimum = False
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError(f"invalid release entry on page {page} from {url}")
@@ -158,20 +158,13 @@ def list_upstream_stable_versions(
                 continue
             version = match.group(1)
             if parse_version(version) >= min_parsed:
-                discovered.add(version)
-                if known_versions is not None and version in known_versions:
-                    page_known_or_older += 1
-                else:
-                    page_new_supported += 1
+                supported.add(version)
             else:
-                page_known_or_older += 1
+                below_minimum = True
 
-        if page_new_supported == 0 and page_known_or_older > 0:
-            settled_pages += 1
-            if settled_pages >= 2:
-                break
-        else:
-            settled_pages = 0
+        discovered.update(supported)
+        if below_minimum and supported <= known:
+            break
 
         link_header = headers.get("Link") or headers.get("link")
         if link_header is not None:

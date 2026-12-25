@@ -13,6 +13,13 @@ CATEGORY_LABELS = {
     "documentation": "Documentation",
 }
 
+ENUM_CHANGE_LABELS = {
+    "enum_constraint_added": "Enum constraint added",
+    "enum_constraint_removed": "Enum constraint removed",
+    "enum_values_added": "Enum values added",
+    "enum_values_removed": "Enum values removed",
+}
+
 PROFILE_PATH_PREFIX = "profiles.<name>."
 FIELD_SEMANTIC_KEYS = (
     "kind",
@@ -167,7 +174,9 @@ def build_schema_diff(
     after = _field_index(to_fields)
     changes: list[dict[str, Any]] = []
 
-    all_paths = sorted(set(before) | set(after))
+    all_paths = sorted(
+        set(before) | set(after), key=lambda path: path.encode("utf-16-be")
+    )
     for path in all_paths:
         left = before.get(path)
         right = after.get(path)
@@ -234,8 +243,10 @@ def build_schema_diff(
         if removed_enum:
             changes.append(
                 {
-                    "kind": "enum_values_removed",
-                    "category": "breakingLike",
+                    "kind": "enum_values_removed"
+                    if right_enum
+                    else "enum_constraint_removed",
+                    "category": "breakingLike" if right_enum else "compatible",
                     "path": path,
                     "values": removed_enum,
                 }
@@ -250,8 +261,10 @@ def build_schema_diff(
         if added_enum:
             changes.append(
                 {
-                    "kind": "enum_values_added",
-                    "category": "compatible",
+                    "kind": "enum_values_added"
+                    if left_enum
+                    else "enum_constraint_added",
+                    "category": "compatible" if left_enum else "breakingLike",
                     "path": path,
                     "values": added_enum,
                 }
@@ -388,14 +401,8 @@ def render_schema_diff_markdown(payload: dict[str, Any]) -> str:
                 lines.append(f"- Type change: `{path}`")
                 lines.append(f"  - From: `{', '.join(item['from'])}`")
                 lines.append(f"  - To: `{', '.join(item['to'])}`")
-            elif kind == "enum_values_added":
-                lines.append(f"- Enum values added: `{path}`")
-                values = ", ".join(
-                    canonical_json_key(value) for value in item["values"]
-                )
-                lines.append(f"  - Values: `{values}`")
-            elif kind == "enum_values_removed":
-                lines.append(f"- Enum values removed: `{path}`")
+            elif kind in ENUM_CHANGE_LABELS:
+                lines.append(f"- {ENUM_CHANGE_LABELS[kind]}: `{path}`")
                 values = ", ".join(
                     canonical_json_key(value) for value in item["values"]
                 )

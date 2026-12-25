@@ -9,6 +9,27 @@ from collections.abc import Callable
 from pathlib import Path
 
 
+def _replace_with_backup(candidate: Path, target: Path) -> Path:
+    backup = Path(tempfile.mkdtemp(prefix=f".{target.name}-backup-", dir=target.parent))
+    try:
+        os.replace(target, backup)
+    except OSError:
+        backup.rmdir()
+        raise
+
+    try:
+        os.replace(candidate, target)
+    except BaseException:
+        try:
+            os.replace(backup, target)
+        except OSError as error:
+            raise RuntimeError(
+                f"failed to restore {target}, original directory remains at {backup}"
+            ) from error
+        raise
+    return backup
+
+
 def replace_directory(candidate: Path, target: Path) -> Path | None:
     if not target.exists():
         os.replace(candidate, target)
@@ -28,16 +49,15 @@ def replace_directory(candidate: Path, target: Path) -> Path | None:
         text=True,
         capture_output=True,
     )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip() or "no diagnostic"
-        raise RuntimeError(
-            f"atomic directory exchange failed for {candidate} ({detail}). "
-            f"The existing target directory {target} was preserved unchanged."
-        )
+    old = (
+        candidate
+        if completed.returncode == 0
+        else _replace_with_backup(candidate, target)
+    )
     try:
-        shutil.rmtree(candidate)
+        shutil.rmtree(old)
     except OSError:
-        return candidate
+        return old
     return None
 
 

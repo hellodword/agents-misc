@@ -8,8 +8,10 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from codex_config_atlas.cli import (
@@ -24,6 +26,7 @@ from codex_config_atlas.registry import (
     json_load,
     schema_url_for_commit,
     sha256_bytes,
+    validate_manifest,
 )
 from codex_config_atlas.upstream import (
     github_request_headers,
@@ -216,7 +219,93 @@ class TagResolutionTests(unittest.TestCase):
             _resolve_tag_commit(TAG, timeout_seconds=1)
 
 
+class CurrentVersionTests(unittest.TestCase):
+    def run_cli(self, *args: str) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["--packaged-version", "0.172.0", *args])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        return out.getvalue()
+
+    def test_explicit_version_and_package_fallback(self) -> None:
+        self.assertEqual(self.run_cli("current"), "0.172.0\n")
+        self.assertEqual(
+            self.run_cli("current", "--schemas", ".", "--current-version=0.151.0"),
+            "0.151.0\n",
+        )
+
+    def test_explicit_registry_supplies_current_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            schemas = repo / "tools" / "codex-config-atlas" / "schemas"
+            seed_registry(schemas)
+            for option, target in (("--repo", repo), ("--schemas", schemas)):
+                with self.subTest(option=option):
+                    args = [option, str(target)]
+                    self.assertEqual(self.run_cli("current", *args), f"{VERSION}\n")
+                    self.assertIn(
+                        f"current={VERSION}", self.run_cli("check-registry", *args)
+                    )
+                    out = repo / "data" / option
+                    self.run_cli("build-data", *args, "--out", str(out))
+                    self.assertEqual(
+                        json_load(out / "versions.json")["current"], VERSION
+                    )
+
+    def test_explicit_version_must_belong_to_target_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            schemas = Path(temporary) / "schemas"
+            seed_registry(schemas)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(
+                    [
+                        "--packaged-version",
+                        "0.172.0",
+                        "--current-version",
+                        "0.151.0",
+                        "check-registry",
+                        "--schemas",
+                        str(schemas),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("0.151.0 is not present", err.getvalue())
+
+
 class SyncSchemaTests(unittest.TestCase):
+    def test_concurrent_syncs_preserve_both_registrations(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            schemas = Path(temporary) / "schemas"
+            seed_registry(schemas)
+            downloads = Barrier(2, timeout=10)
+
+            def download(*args, **kwargs) -> bytes:
+                downloads.wait()
+                return SCHEMA
+
+            versions = ["0.149.0", "0.150.0"]
+            with (
+                patch(
+                    "codex_config_atlas.cli._resolve_tag_commit", return_value=COMMIT_B
+                ),
+                patch("codex_config_atlas.cli._fetch_schema", side_effect=download),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                jobs = [
+                    pool.submit(_handle_sync_schema, sync_args(schemas, version=v))
+                    for v in versions
+                ]
+                for job in jobs:
+                    self.assertEqual(job.result(), 0)
+
+            manifest = validate_manifest(schemas, json_load(schemas / "manifest.json"))
+            self.assertEqual(
+                [item["version"] for item in manifest["versions"]], [VERSION, *versions]
+            )
+
     def test_resync_is_idempotent_and_preserves_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             schemas = Path(temporary_directory) / "schemas"
@@ -420,7 +509,7 @@ class SyncSchemaTests(unittest.TestCase):
                 _handle_sync_schema(sync_args(schemas))
             self.assertEqual(tree_digest(schemas), original)
 
-    def test_exchange_failure_preserves_original_tree(self) -> None:
+    def test_failed_backup_preserves_original_tree(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             schemas = Path(temporary_directory) / "schemas"
             seed_registry(schemas)
@@ -437,13 +526,17 @@ class SyncSchemaTests(unittest.TestCase):
                         args=["mv"], returncode=1, stdout="", stderr="unsupported"
                     ),
                 ),
-                self.assertRaisesRegex(
-                    RuntimeError, "atomic directory exchange failed"
+                patch(
+                    "codex_config_atlas.atomic_output.os.replace",
+                    side_effect=OSError("cannot move registry"),
                 ),
+                self.assertRaisesRegex(OSError, "cannot move registry"),
             ):
                 _handle_sync_schema(sync_args(schemas))
 
             self.assertEqual(tree_digest(schemas), original)
+            self.assertFalse(list(schemas.parent.glob(".schemas-backup-*")))
+            self.assertFalse(list(schemas.parent.glob(".schemas-sync-*")))
 
 
 class UpstreamDiscoveryAndReleaseSyncTests(unittest.TestCase):
@@ -571,7 +664,27 @@ class UpstreamDiscoveryAndReleaseSyncTests(unittest.TestCase):
         self.assertEqual(discovered, ["0.149.0", "0.150.0"])
         self.assertEqual(len(calls), 2)
 
-    def test_early_pagination_stop_and_batch_ls_remote_tag_resolution(self) -> None:
+    def test_discovers_older_patch_after_two_registered_pages(self) -> None:
+        pages = iter(["0.151.0", "0.150.0", "0.149.1", "0.149.0"])
+
+        def fetch_page(url: str, timeout: float, limit: int):
+            version = next(pages)
+            item = {
+                "tag_name": f"rust-v{version}",
+                "published_at": "2026-09-01T00:00:00Z",
+            }
+            headers = {} if version == "0.149.0" else {"Link": '<next>; rel="next"'}
+            return [item], headers
+
+        versions = list_upstream_stable_versions(
+            min_version="0.129.0",
+            timeout_seconds=2,
+            fetch_page=fetch_page,
+            known_versions={"0.149.0", "0.150.0", "0.151.0"},
+        )
+        self.assertEqual(versions, ["0.149.0", "0.149.1", "0.150.0", "0.151.0"])
+
+    def test_pagination_stops_below_supported_versions(self) -> None:
         pages = [
             (
                 [
@@ -602,7 +715,11 @@ class UpstreamDiscoveryAndReleaseSyncTests(unittest.TestCase):
                         "draft": False,
                         "prerelease": False,
                         "published_at": "2026-09-03T00:00:00Z",
-                    }
+                    },
+                    {
+                        "tag_name": "rust-v0.148.1",
+                        "published_at": "2026-09-02T12:00:00Z",
+                    },
                 ],
                 {"Link": '<https://api.github.com/r?page=4>; rel="next"'},
             ),
@@ -627,14 +744,15 @@ class UpstreamDiscoveryAndReleaseSyncTests(unittest.TestCase):
             return pages[len(calls) - 1]
 
         discovered = list_upstream_stable_versions(
-            min_version="0.129.0",
+            min_version="0.149.0",
             timeout_seconds=2.0,
             fetch_page=fake_fetch_page,
-            known_versions={"0.148.0", "0.149.0", "0.150.0"},
+            known_versions={"0.149.0", "0.150.0"},
         )
         self.assertEqual(discovered, ["0.149.0", "0.150.0", "0.151.0"])
         self.assertEqual(len(calls), 3)
 
+    def test_batch_ls_remote_tag_resolution(self) -> None:
         tag_obj_sha = "1" * 40
         peeled_commit_sha = "2" * 40
         lightweight_sha = "3" * 40

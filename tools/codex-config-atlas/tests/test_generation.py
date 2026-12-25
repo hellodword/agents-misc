@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
+import os
 import subprocess
 import tempfile
 import unittest
@@ -183,71 +183,97 @@ class HistoricalGenerationTests(unittest.TestCase):
             ]
             self.assertEqual(leftovers, [])
 
-    def test_failed_exchange_preserves_target_and_removes_candidate(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory).resolve()
-            output = root / "output"
-            output.mkdir()
-            (output / "value").write_text("before")
-            original = tree_digest(output)
 
-            def populate(candidate: Path) -> None:
-                (candidate / "value").write_text("after")
+class DirectoryReplacementTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.output = self.root / "output"
+        self.output.mkdir()
+        (self.output / "value").write_text("before")
 
-            with (
-                patch(
-                    "codex_config_atlas.atomic_output.subprocess.run",
-                    return_value=subprocess.CompletedProcess(
-                        args=["mv"], returncode=1, stdout="", stderr="unsupported"
-                    ),
+    def populate(self, candidate: Path) -> None:
+        (candidate / "value").write_text("after")
+
+    def disable_exchange(self) -> None:
+        self.enterContext(
+            patch(
+                "codex_config_atlas.atomic_output.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["mv"], 1, stderr="unsupported"
                 ),
-                self.assertRaisesRegex(
-                    RuntimeError, "atomic directory exchange failed"
-                ) as error,
-            ):
-                build_directory_atomically(output, populate)
-
-            self.assertIn(
-                f"existing target directory {output} was preserved unchanged",
-                str(error.exception),
             )
-            self.assertEqual(tree_digest(output), original)
-            self.assertEqual(list(root.iterdir()), [output])
+        )
+
+    def test_installs_candidate_without_exchange(self) -> None:
+        self.disable_exchange()
+        self.assertIsNone(build_directory_atomically(self.output, self.populate))
+        self.assertEqual((self.output / "value").read_text(), "after")
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_failed_install_restores_original_and_removes_candidate(self) -> None:
+        self.disable_exchange()
+        original = tree_digest(self.output)
+        replace = os.replace
+
+        def fail_install(source: Path, target: Path) -> None:
+            if "-generate-" in source.name:
+                raise OSError("cannot install candidate")
+            replace(source, target)
+
+        with (
+            patch(
+                "codex_config_atlas.atomic_output.os.replace", side_effect=fail_install
+            ),
+            self.assertRaisesRegex(OSError, "cannot install candidate"),
+        ):
+            build_directory_atomically(self.output, self.populate)
+
+        self.assertEqual(tree_digest(self.output), original)
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_failed_rollback_reports_backup(self) -> None:
+        self.disable_exchange()
+        replace = os.replace
+
+        def fail_restore(source: Path, target: Path) -> None:
+            if target == self.output:
+                raise OSError("target unavailable")
+            replace(source, target)
+
+        with (
+            patch(
+                "codex_config_atlas.atomic_output.os.replace", side_effect=fail_restore
+            ),
+            self.assertRaises(RuntimeError) as error,
+        ):
+            build_directory_atomically(self.output, self.populate)
+
+        (backup,) = self.root.iterdir()
+        self.assertIn(str(backup), str(error.exception))
+        self.assertEqual((backup / "value").read_text(), "before")
 
     def test_old_output_cleanup_failure_keeps_committed_new_tree(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            output = root / "output"
-            output.mkdir()
-            (output / "value").write_text("before")
+        self.check_cleanup_failure()
 
-            def populate(candidate: Path) -> None:
-                (candidate / "value").write_text("after")
+    def test_backup_cleanup_failure_keeps_committed_new_tree(self) -> None:
+        self.disable_exchange()
+        self.check_cleanup_failure()
 
-            real_rmtree = shutil.rmtree
+    def check_cleanup_failure(self) -> None:
+        with (
+            patch(
+                "codex_config_atlas.atomic_output.shutil.rmtree",
+                side_effect=OSError("injected cleanup failure"),
+            ),
+            self.assertWarnsRegex(RuntimeWarning, "old output remains at") as warning,
+        ):
+            retained = build_directory_atomically(self.output, self.populate)
 
-            def fail_old_output(path: Path, *args: object, **kwargs: object) -> None:
-                if "-generate-" in Path(path).name:
-                    raise OSError("injected cleanup failure")
-                real_rmtree(path, *args, **kwargs)
-
-            with (
-                patch(
-                    "codex_config_atlas.atomic_output.shutil.rmtree",
-                    side_effect=fail_old_output,
-                ),
-                self.assertWarnsRegex(
-                    RuntimeWarning, "old output remains at"
-                ) as warning,
-            ):
-                retained = build_directory_atomically(output, populate)
-
-            self.assertIsNotNone(retained)
-            assert retained is not None
-            self.assertIn(str(retained), str(warning.warning))
-            self.assertEqual((output / "value").read_text(), "after")
-            self.assertEqual((retained / "value").read_text(), "before")
-            real_rmtree(retained)
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertIn(str(retained), str(warning.warning))
+        self.assertEqual((self.output / "value").read_text(), "after")
+        self.assertEqual((retained / "value").read_text(), "before")
 
 
 if __name__ == "__main__":

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import io
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import tomlkit
-import tomllib
+from codex_config_atlas.schema_normalize import normalize_schema
 from codex_config_atlas.toml_example import generate_example_toml
 from codex_config_atlas.toml_generate import generate_toml
 
@@ -26,6 +27,7 @@ def field(
         "path": path,
         "tomlPath": path,
         "renderTomlPath": path,
+        "renderTomlParts": path.split("."),
         "kind": "scalar",
         "types": types or ["string"],
         "required": "never",
@@ -41,6 +43,44 @@ def field(
 
 
 class TomlGenerationTests(unittest.TestCase):
+    def test_preserves_literal_keys_and_table_segments(self) -> None:
+        key = "hide_gpt-5.1-codex-max_migration_prompt"
+        schema = {
+            "properties": {
+                "notice": {
+                    "properties": {
+                        key: {"type": "boolean", "default": False},
+                        "optional.key": {"type": "integer"},
+                    }
+                },
+                "a.b": {"type": "integer", "default": 1},
+                "a": {"properties": {"b": {"type": "integer", "default": 2}}},
+                "server.list": {
+                    "additionalProperties": {
+                        "properties": {'name "id"': {"type": "string", "default": "x"}}
+                    }
+                },
+            }
+        }
+        fields = normalize_schema(schema)
+        self.assertIn(f"notice.{key}", [item["path"] for item in fields])
+        for mode in ("default", "reference"):
+            with self.subTest(mode=mode):
+                output = generate_toml(
+                    "1", "tag", "https://example.invalid", fields, mode
+                )
+                self.assertEqual(
+                    tomllib.loads(output),
+                    {
+                        "notice": {key: False},
+                        "a.b": 1,
+                        "a": {"b": 2},
+                        "server.list": {"example": {'name "id"': "x"}},
+                    },
+                )
+                if mode == "reference":
+                    self.assertIn('# "optional.key" = 0', output)
+
     def test_merges_duplicate_branches_in_stable_order(self) -> None:
         branches = [
             field(

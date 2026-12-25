@@ -5,6 +5,7 @@ from copy import deepcopy
 from typing import Any
 
 from tomlkit import item as toml_item
+from tomlkit import key as toml_key
 from tomlkit.exceptions import ConvertError, InvalidStringError
 
 from .json_value import canonical_json_key, canonical_json_value
@@ -55,8 +56,8 @@ def _placeholder_value(field: dict[str, Any]) -> Any:
     return "..."
 
 
-def _render_assignment(field: dict[str, Any], value: Any, commented: bool) -> str:
-    assignment = f"{field['renderTomlPath'].split('.')[-1]} = {_toml_literal(value)}"
+def _render_assignment(key: str, value: Any, commented: bool) -> str:
+    assignment = f"{key} = {_toml_literal(value)}"
     return f"# {assignment}" if commented else assignment
 
 
@@ -105,11 +106,11 @@ def _merge_field_group(group: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _leaf_fields(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for field in fields:
         if field["kind"] in {"table", "map"}:
             continue
-        groups[field["renderTomlPath"]].append(field)
+        groups[tuple(field["renderTomlParts"])].append(field)
     return [_merge_field_group(groups[path]) for path in sorted(groups)]
 
 
@@ -130,8 +131,9 @@ def generate_toml(
         if mode == "default" and not field["hasDefault"]:
             continue
 
-        render_path = field["renderTomlPath"]
-        section = ".".join(render_path.split(".")[:-1])
+        *parents, name = field["renderTomlParts"]
+        section = toml_key(parents).as_string() if parents else ""
+        key = toml_key(name).as_string()
         lines: list[str] = []
 
         if mode == "reference":
@@ -144,7 +146,7 @@ def generate_toml(
         if field["hasDefault"]:
             default = field["default"]
             try:
-                lines.append(_render_assignment(field, default, commented=False))
+                lines.append(_render_assignment(key, default, commented=False))
             except (ConvertError, InvalidStringError):
                 if mode == "default":
                     lines.extend(_render_default_note(field))
@@ -152,13 +154,13 @@ def generate_toml(
                     lines.extend(_render_default_note(field))
                     lines.append(
                         _render_assignment(
-                            field, _placeholder_value(field), commented=True
+                            key, _placeholder_value(field), commented=True
                         )
                     )
         else:
             placeholder = _placeholder_value(field)
             lines.append(
-                _render_assignment(field, placeholder, commented=(mode == "reference"))
+                _render_assignment(key, placeholder, commented=(mode == "reference"))
             )
 
         sections[section].append(lines)

@@ -36,14 +36,6 @@ def _pointer_join(pointer: str, *segments: str | int) -> str:
     return current
 
 
-def _path_join(parts: list[str]) -> str:
-    return ".".join(parts)
-
-
-def _render_toml_path(path: str) -> str:
-    return path.replace(PLACEHOLDER_KEY, EXAMPLE_KEY)
-
-
 def _normalize_types(value: Any) -> list[str]:
     if value is None:
         return []
@@ -580,23 +572,26 @@ def normalize_schema(schema: dict[str, Any]) -> list[dict[str, Any]]:
 
     root_summary, _, root_ref_stack, _ = _summarize_node(resolver, schema, "#")
     root_properties = root_summary["properties"]
-    fields: dict[str, dict[str, Any]] = {}
+    fields: dict[tuple[str, ...], dict[str, Any]] = {}
 
     def visit(
         node: Any,
         pointer: str,
-        parts: list[str],
+        parts: list[str | None],
         required: str,
         ref_stack: tuple[str, ...],
     ) -> None:
         summary, origin_pointer, active_refs, recursive = _summarize_node(
             resolver, node, pointer, ref_stack
         )
-        path = _path_join(parts)
+        path_parts = tuple(PLACEHOLDER_KEY if part is None else part for part in parts)
+        render_parts = [EXAMPLE_KEY if part is None else part for part in parts]
+        path = ".".join(path_parts)
         field = {
             "path": path,
             "tomlPath": path,
-            "renderTomlPath": _render_toml_path(path),
+            "renderTomlPath": ".".join(render_parts),
+            "renderTomlParts": render_parts,
             "kind": _kind_for_summary(summary),
             "types": summary["types"],
             "required": required,
@@ -615,9 +610,9 @@ def normalize_schema(schema: dict[str, Any]) -> list[dict[str, Any]]:
                 if summary["additional_properties"] is False
                 else None
             ),
-            "mapKey": PLACEHOLDER_KEY if PLACEHOLDER_KEY in parts else None,
+            "mapKey": PLACEHOLDER_KEY if None in parts else None,
         }
-        fields[path] = field
+        fields[path_parts] = field
 
         if recursive:
             return
@@ -637,7 +632,7 @@ def normalize_schema(schema: dict[str, Any]) -> list[dict[str, Any]]:
             visit(
                 additional,
                 _pointer_join(pointer, "additionalProperties"),
-                parts + [PLACEHOLDER_KEY],
+                parts + [None],
                 REQUIRED_NEVER,
                 active_refs,
             )
@@ -651,7 +646,7 @@ def normalize_schema(schema: dict[str, Any]) -> list[dict[str, Any]]:
             root_ref_stack,
         )
 
-    return sorted(fields.values(), key=lambda item: item["path"].split("."))
+    return [fields[parts] for parts in sorted(fields)]
 
 
 def defaults_from_fields(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
