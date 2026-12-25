@@ -22,7 +22,12 @@ def run(options):
         if app.suffix.lower() == ".py"
         else [str(app)]
     )
-    argv += options["app_arg"] or ["--result", str(application_result)]
+    app_args = list(options["app_arg"])
+    argv += (
+        app_args
+        if "--result" in app_args
+        else ["--result", str(application_result), *app_args]
+    )
     with (output / "application.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
 
