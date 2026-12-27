@@ -14,6 +14,50 @@ import traceback
 from pathlib import Path
 
 
+def write_receipt(path, receipt):
+    temporary = path.with_suffix(".json.partial")
+    with temporary.open("w") as stream:
+        json.dump(receipt, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def check_upgrade(directory, policy):
+    report = directory / "upgrade-result.json"
+    if not policy["expectsUpgradeResult"] and not os.path.lexists(report):
+        return
+    try:
+        if report.is_symlink() or not report.is_file():
+            raise ValueError("missing or non-regular report")
+        data = json.loads(report.read_text())
+        if not isinstance(data, dict) or data.keys() != {"version", "mode", "job", "required", "warnings"}:
+            raise ValueError("expected version, mode, job, required and warnings")
+        if type(data["version"]) is not int or data["version"] != 1 or data["mode"] != "upgrade":
+            raise ValueError("expected a version 1 upgrade report")
+        if not isinstance(data["job"], str) or not data["job"].strip() or data["required"] != "passed":
+            raise ValueError("expected a named job with passed required checks")
+        warnings = data["warnings"]
+        if not isinstance(warnings, list) or not all(isinstance(w, str) and w.strip() for w in warnings):
+            raise ValueError("warnings must be a list of nonblank strings")
+        if policy["strictUpgrade"] and warnings:
+            raise ValueError("strict checks require an empty warnings list")
+        allowed = policy["allowedUpgradeWarnings"]
+        if allowed is not None and not set(warnings).issubset(allowed):
+            raise ValueError("warnings include an undeclared diagnostic")
+    except (OSError, ValueError) as error:
+        message = f"upgrade-result.json validation failed: {error}"
+        with (directory / "driver-error.log").open("a") as log:
+            print(message, file=log)
+        path = directory / "driver-result.json"
+        if path.is_file() and not path.is_symlink():
+            receipt = json.loads(path.read_text())
+            if receipt.get("outcome") in ("passed", "unconfirmed"):
+                receipt["outcome"] = "failed"
+                write_receipt(path, receipt)
+        sys.exit(message)
+
+
 def install(Driver):
     directory = Path(os.environ.pop("VM_TEST_EVIDENCE"))
     run_id = os.environ.pop("VM_TEST_RUN_ID")
@@ -33,12 +77,7 @@ def install(Driver):
         with lock:
             receipt.update(changes)
             receipt["updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            temporary = directory / "driver-result.json.partial"
-            with temporary.open("w") as stream:
-                json.dump(receipt, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(directory / "driver-result.json")
+            write_receipt(directory / "driver-result.json", receipt)
 
     def failed(outcome):
         with lock:
@@ -251,7 +290,9 @@ class DriverObserver(importlib.abc.MetaPathFinder):
         return spec
 
 
-if os.environ.get("VM_TEST_EVIDENCE") and os.environ.get("VM_TEST_RUN_ID"):
+if __name__ == "__main__" and sys.argv[1] == "--check-upgrade":
+    check_upgrade(Path(sys.argv[2]), json.loads(sys.argv[3]))
+elif os.environ.get("VM_TEST_EVIDENCE") and os.environ.get("VM_TEST_RUN_ID"):
     # Nix's Python wrapper adds its locked dependencies after sitecustomize.
     # Attach when that wrapper imports the driver, before constructing it.
     sys.meta_path.insert(0, DriverObserver())

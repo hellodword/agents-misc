@@ -20,10 +20,7 @@ lib.genAttrs supportedSystems (
         ../LICENSE
       ];
     };
-    kitPython = pkgs.python3.withPackages (p: [
-      p.tiktoken
-      p.markdown-it-py
-    ]);
+    kitPython = pkgs.python3.withPackages (p: [ p.tiktoken ]);
     o200k = pkgs.fetchurl {
       url = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken";
       sha256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d";

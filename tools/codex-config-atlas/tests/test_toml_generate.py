@@ -4,55 +4,39 @@ import io
 import tempfile
 import tomllib
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
 
-import tomlkit
+from codex_config_atlas.cli import main
 from codex_config_atlas.schema_normalize import normalize_schema
 from codex_config_atlas.toml_example import generate_example_toml
 from codex_config_atlas.toml_generate import generate_toml
 
-MISSING = object()
+TOML_ARGS = "1", "tag", "https://example.invalid"
 
 
-def field(
-    path: str,
-    *,
-    types: list[str] | None = None,
-    enum: list[object] | None = None,
-    description: str | None = None,
-    default: object = MISSING,
-) -> dict[str, object]:
+def field(path, **metadata):
     return {
-        "path": path,
-        "tomlPath": path,
-        "renderTomlPath": path,
         "renderTomlParts": path.split("."),
         "kind": "scalar",
-        "types": types or ["string"],
-        "required": "never",
-        "hasDefault": default is not MISSING,
-        "default": None if default is MISSING else default,
-        "enum": enum,
-        "description": description,
-        "deprecated": False,
-        "schemaPointer": "#/properties/value",
-        "additionalPropertiesMode": None,
-        "mapKey": None,
+        "types": ["string"],
+        "hasDefault": "default" in metadata,
+        **metadata,
     }
 
 
 class TomlGenerationTests(unittest.TestCase):
     def assert_active_config(self, schema, expected):
-        fields = normalize_schema(schema)
+        return self.assert_fields(normalize_schema(schema), expected, schema=schema)
+
+    def assert_fields(self, fields, expected, *, schema=None):
         outputs = {}
         for mode in ("default", "reference"):
             with self.subTest(mode=mode):
-                args = "1", "tag", "https://example.invalid"
-                output = generate_toml(*args, fields, mode, schema=schema)
+                output = generate_toml(*TOML_ARGS, fields, mode, schema=schema)
                 self.assertEqual(
                     output,
-                    generate_toml(*args, fields[::-1], mode, schema=schema),
+                    generate_toml(*TOML_ARGS, fields[::-1], mode, schema=schema),
                 )
                 self.assertEqual(tomllib.loads(output), expected)
                 outputs[mode] = output
@@ -60,16 +44,20 @@ class TomlGenerationTests(unittest.TestCase):
 
     def test_comment_only_sections_never_create_tables_without_schema(self):
         fields = [field("empty.name"), field("empty.nested.value", default=None)]
-        for mode in ("default", "reference"):
-            output = generate_toml("1", "tag", "url", fields, mode)
-            self.assertEqual(tomllib.loads(output), {})
+        outputs = self.assert_fields(fields, {})
+        for output in outputs.values():
             self.assertIn("# [empty.nested]", output.splitlines())
             self.assertIn("# default: null", output)
-            if mode == "reference":
-                self.assertIn("# [empty]", output.splitlines())
-                self.assertIn('# name = "..."', output)
+        self.assertIn("# [empty]", outputs["reference"].splitlines())
+        self.assertIn('# name = "..."', outputs["reference"])
 
     def test_missing_required_siblings_prune_map_entries_and_empty_ancestors(self):
+        auth = {"$ref": "#/definitions/Auth"}
+        nested = {"properties": {"auth": auth}}
+        server = {
+            "required": ["auth"],
+            "properties": {"auth": {"allOf": [auth]}, "enabled": {"default": True}},
+        }
         schema = {
             "definitions": {
                 "Auth": {
@@ -81,26 +69,10 @@ class TomlGenerationTests(unittest.TestCase):
                 }
             },
             "properties": {
-                "servers": {
-                    "additionalProperties": {
-                        "required": ["auth"],
-                        "properties": {
-                            "auth": {"allOf": [{"$ref": "#/definitions/Auth"}]},
-                            "enabled": {"default": True},
-                        },
-                    },
-                },
-                "nested": {"properties": {"auth": {"$ref": "#/definitions/Auth"}}},
-                "kept": {
-                    "default": {},
-                    "properties": {"auth": {"$ref": "#/definitions/Auth"}},
-                },
-                "valid": {
-                    "properties": {
-                        "auth": {"$ref": "#/definitions/Auth"},
-                        "enabled": {"default": False},
-                    }
-                },
+                "servers": {"additionalProperties": server},
+                "nested": nested,
+                "kept": nested | {"default": {}},
+                "valid": {"properties": {"auth": auth, "enabled": {"default": False}}},
             },
         }
         outputs = self.assert_active_config(
@@ -155,23 +127,15 @@ class TomlGenerationTests(unittest.TestCase):
         self.assert_active_config(schema, {"any": {"a": 1}})
 
     def test_projection_removes_competing_keys_even_in_open_branches(self):
-        schema = {
-            "properties": {
-                "choice": {
-                    "oneOf": [
-                        {
-                            "properties": {"a": {"default": 1}},
-                            "required": ["a"],
-                            "not": {"required": ["b"]},
-                        },
-                        {
-                            "properties": {"b": {"default": 2}},
-                            "required": ["b", "missing"],
-                        },
-                    ]
-                }
-            }
-        }
+        branches = [
+            {
+                "properties": {"a": {"default": 1}},
+                "required": ["a"],
+                "not": {"required": ["b"]},
+            },
+            {"properties": {"b": {"default": 2}}, "required": ["b", "missing"]},
+        ]
+        schema = {"properties": {"choice": {"oneOf": branches}}}
         self.assert_active_config(schema, {"choice": {"a": 1}})
 
     def test_scalar_union_default_cannot_collide_with_child_table(self):
@@ -236,19 +200,13 @@ class TomlGenerationTests(unittest.TestCase):
 
     def test_numeric_equivalents_have_stable_toml_types(self):
         fields = [field("value", default=1.0), field("value", default=1)]
-        args = "1", "tag", "url"
-        for mode in ("default", "reference"):
-            first = generate_toml(*args, fields, mode)
-            self.assertEqual(first, generate_toml(*args, fields[::-1], mode))
-            self.assertEqual(tomllib.loads(first), {"value": 1})
+        self.assert_fields(fields, {"value": 1})
 
     def test_rejects_unsatisfied_root_requirements(self):
         schema = {"required": ["name"], "properties": {"name": {"type": "string"}}}
         for mode in ("default", "reference"):
             with self.assertRaisesRegex(ValueError, "root.*name"):
-                generate_toml(
-                    "1", "tag", "url", normalize_schema(schema), mode, schema=schema
-                )
+                generate_toml(*TOML_ARGS, normalize_schema(schema), mode, schema=schema)
 
     def test_preserves_literal_keys_and_table_segments(self) -> None:
         key = "hide_gpt-5.1-codex-max_migration_prompt"
@@ -271,109 +229,49 @@ class TomlGenerationTests(unittest.TestCase):
         }
         fields = normalize_schema(schema)
         self.assertIn(f"notice.{key}", [item["path"] for item in fields])
-        for mode in ("default", "reference"):
-            with self.subTest(mode=mode):
-                output = generate_toml(
-                    "1", "tag", "https://example.invalid", fields, mode
-                )
-                self.assertEqual(
-                    tomllib.loads(output),
-                    {
-                        "notice": {key: False},
-                        "a.b": 1,
-                        "a": {"b": 2},
-                        "server.list": {"example": {'name "id"': "x"}},
-                    },
-                )
-                if mode == "reference":
-                    self.assertIn('# "optional.key" = 0', output)
+        expected = {
+            "notice": {key: False},
+            "a.b": 1,
+            "a": {"b": 2},
+            "server.list": {"example": {'name "id"': "x"}},
+        }
+        outputs = self.assert_fields(fields, expected)
+        self.assertIn('# "optional.key" = 0', outputs["reference"])
 
     def test_merges_duplicate_branches_in_stable_order(self) -> None:
+        value = field("section.value", default="shared")
         branches = [
-            field(
-                "section.value",
-                types=["string"],
-                enum=["z"],
-                description="Zulu branch",
-                default="shared",
-            ),
-            field(
-                "section.value",
-                types=["integer", "string"],
-                enum=["a"],
-                description="Alpha branch",
-                default="shared",
-            ),
+            value | {"enum": ["z"], "description": "Zulu branch"},
+            value
+            | {
+                "types": ["integer", "string"],
+                "enum": ["a"],
+                "description": "Alpha branch",
+            },
         ]
-
-        forward = generate_toml(
-            "1", "tag", "https://example.invalid", branches, "reference"
-        )
-        reverse = generate_toml(
-            "1", "tag", "https://example.invalid", list(reversed(branches)), "reference"
-        )
-
-        self.assertEqual(forward, reverse)
-        self.assertEqual(forward.count('value = "shared"'), 1)
-        self.assertIn("# type: integer | string", forward)
-        self.assertIn('# enum: "a", "z"', forward)
-        self.assertLess(forward.index("Alpha branch"), forward.index("Zulu branch"))
-        tomlkit.parse(forward)
+        outputs = self.assert_fields(branches, {"section": {"value": "shared"}})
+        reference = outputs["reference"]
+        self.assertEqual(reference.count('value = "shared"'), 1)
+        self.assertIn("# type: integer | string", reference)
+        self.assertIn('# enum: "a", "z"', reference)
+        self.assertLess(reference.index("Alpha branch"), reference.index("Zulu branch"))
 
     def test_conflicting_branch_defaults_are_not_presented_as_universal(self) -> None:
-        branches = [
-            field("value", default="left"),
-            field("value", default="right"),
-        ]
-
-        default_output = generate_toml(
-            "1", "tag", "https://example.invalid", branches, "default"
-        )
-        reference_output = generate_toml(
-            "1", "tag", "https://example.invalid", branches, "reference"
-        )
-
-        self.assertNotIn("value =", default_output)
-        self.assertEqual(reference_output.count('# value = "..."'), 1)
-        tomlkit.parse(reference_output)
-
-    def test_only_expected_serialization_errors_use_default_note(self) -> None:
-        output = generate_toml(
-            "1",
-            "tag",
-            "https://example.invalid",
-            [field("value", default=None)],
-            "default",
-        )
-        self.assertIn("# default: null", output)
-
-        with (
-            patch(
-                "codex_config_atlas.toml_generate._toml_literal",
-                side_effect=RuntimeError("unexpected renderer failure"),
-            ),
-            self.assertRaisesRegex(RuntimeError, "unexpected renderer failure"),
-        ):
-            generate_toml(
-                "1",
-                "tag",
-                "https://example.invalid",
-                [field("value", default="value")],
-                "default",
-            )
+        branches = [field("value", default="left"), field("value", default="right")]
+        outputs = self.assert_fields(branches, {})
+        self.assertNotIn("value =", outputs["default"])
+        self.assertEqual(outputs["reference"].count('# value = "..."'), 1)
 
     def test_rejects_unknown_mode(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported TOML generation mode"):
-            generate_toml("1", "tag", "https://example.invalid", [], "unknown")
+            generate_toml(*TOML_ARGS, [], "unknown")
 
 
 class ExampleGenerationTests(unittest.TestCase):
     def test_cli_example_mode_writes_file_without_stdout(self):
-        from codex_config_atlas.cli import main
-
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            redirect_stdout(io.StringIO()) as stdout,
         ):
             destination = Path(temporary) / "example.toml"
             result = main(

@@ -71,9 +71,9 @@ class _Projector:
                 base = clauses.copy()
                 base[i] = {k: v for k, v in clause.items() if k != keyword}
                 branches = [list(self._clauses(b)) for b in clause[keyword]]
-                names = set().union(*map(_named_keys, branches))
+                names = set().union(*map(_named_keys, branches)) - _named_keys(base)
                 for branch in branches:
-                    excluded = names - _named_keys(branch) - _named_keys(base)
+                    excluded = names - _named_keys(branch)
                     children = {
                         k: v for k, v in candidate.children.items() if k not in excluded
                     }
@@ -134,7 +134,7 @@ def active_default_paths(
             node = node.children.setdefault(part, _Candidate())
         node.value = value
 
-    schema = schema if schema is not None else {}
+    schema = schema or {}
     projector = _Projector(schema)
     tree = projector.project(candidate, list(projector._clauses(schema)), root=True)
     if tree is _MISSING:
@@ -144,7 +144,7 @@ def active_default_paths(
         raise ValueError(f"cannot generate a valid root configuration: {error.message}")
 
     def leaves(value: Any, path: _Path) -> Iterator[_Path]:
-        if path in defaults and value == defaults[path]:
+        if value == defaults.get(path, _MISSING):
             yield path
         else:
             for name, child in value.items():

@@ -32,6 +32,11 @@ func newTestExecutor(t *testing.T) *Executor {
 	}
 	// A missing cgroup parent stops admitted sessions before opening a real socket.
 	e := &Executor{root: root, db: db, groups: filepath.Join(dir, "groups"), sessions: map[string]*runtimeSession{}}
+	// Session control and evidence operations must work even on a full disk.
+	e.statfs = func(_ string, st *unix.Statfs_t) error {
+		st.Bsize = 4096
+		return nil
+	}
 	t.Cleanup(e.Close)
 	return e
 }
@@ -49,7 +54,7 @@ func TestSessionDiskAdmission(t *testing.T) {
 		{"state below floor", false, blocks - 1, 4096, nil, false},
 		{"store below floor", true, blocks - 1, 4096, nil, false},
 		{"state missing", false, 0, 0, unix.ENOENT, false},
-		{"store missing on injected probe", true, 0, 0, unix.ENOENT, false},
+		{"store missing", true, 0, 0, unix.ENOENT, false},
 		{"store statfs error", true, blocks, 4096, unix.EIO, false},
 		{"invalid block size", false, blocks, -1, nil, false},
 		{"at floor", false, blocks, 4096, nil, true},
@@ -93,14 +98,6 @@ func TestSessionDiskAdmission(t *testing.T) {
 
 func TestSessionControlUnderDiskPressure(t *testing.T) {
 	e := newTestExecutor(t)
-	e.diskPaths = []string{"fixture"}
-	e.statfs = func(path string, st *unix.Statfs_t) error {
-		if path != "fixture" {
-			t.Fatal("unexpected disk path", path)
-		}
-		st.Bsize, st.Bavail = 4096, 1
-		return nil
-	}
 	now := time.Now().UTC()
 	deadline := now.Add(time.Hour)
 	a := Request{WorkerInstance: wire.ID(), TaskID: wire.ID(), Deadline: &deadline, Reason: "cancelled"}
@@ -140,11 +137,6 @@ func TestSessionControlUnderDiskPressure(t *testing.T) {
 
 func TestSealedSessionInventorySurvivesRestartAndReleasesOwnedFiles(t *testing.T) {
 	e := newTestExecutor(t)
-	// A full filesystem must not gate the inventory or removal of retained evidence.
-	e.statfs = func(_ string, st *unix.Statfs_t) error {
-		st.Bsize, st.Bavail = 4096, 0
-		return nil
-	}
 	root := e.root
 	s := &Session{ID: wire.ID(), WorkerInstance: wire.ID(), TaskID: wire.ID(), ExecutorInstance: e.db.InstanceID, Resources: wire.NixResources{State: "owned"}}
 	if err := e.save(s); err != nil {

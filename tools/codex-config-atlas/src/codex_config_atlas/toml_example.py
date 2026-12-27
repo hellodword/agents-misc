@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-import re
 import textwrap
+from collections.abc import Iterable
 from typing import Any
 
-from tomlkit import item
+import tomlkit
 from tomlkit.exceptions import ConvertError, InvalidStringError
 
 from .json_value import canonical_json_key
@@ -32,12 +32,8 @@ _CONSTRAINTS = (
 )
 
 
-def _key(value: str) -> str:
-    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else item(value).as_string()
-
-
-def _path(parts: tuple[str, ...]) -> str:
-    return ".".join(_key(part) for part in parts)
+def toml_key(parts: str | Iterable[str]) -> str:
+    return tomlkit.key(parts).as_string()
 
 
 def toml_literal(value: Any) -> str:
@@ -46,26 +42,29 @@ def toml_literal(value: Any) -> str:
     if value is None:
         raise ValueError("TOML has no null value")
     if isinstance(value, dict):
-        return (
-            "{ "
-            + ", ".join(
-                f"{_key(key)} = {toml_literal(value[key])}" for key in sorted(value)
-            )
-            + " }"
-            if value
-            else "{}"
+        entries = (
+            f"{toml_key(k)} = {toml_literal(v)}" for k, v in sorted(value.items())
         )
+        return "{ " + ", ".join(entries) + " }" if value else "{}"
     if isinstance(value, list):
         return "[" + ", ".join(toml_literal(element) for element in value) + "]"
-    return item(value).as_string()
+    return tomlkit.item(value).as_string()
 
 
-def is_toml_value(value: Any) -> bool:
+def try_toml_literal(value: Any) -> str | None:
     try:
-        toml_literal(value)
-        return True
+        return toml_literal(value)
     except (ValueError, ConvertError, InvalidStringError):
-        return False
+        return None
+
+
+def _allowed_values(node: dict[str, Any]) -> list[Any]:
+    return [node["const"]] if "const" in node else node.get("enum", [])
+
+
+def _types(node: dict[str, Any]) -> list[str]:
+    types = node.get("type", [])
+    return [types] if isinstance(types, str) else types
 
 
 def _comments(text: str) -> list[str]:
@@ -112,17 +111,19 @@ class _Example:
         for value in ([node["default"]] if "default" in node else []) + node.get(
             "examples", []
         ):
-            if is_toml_value(value):
+            if try_toml_literal(value) is not None:
                 return value
-        values = [node["const"]] if "const" in node else node.get("enum", [])
+        values = _allowed_values(node)
         if values:
-            return next((value for value in values if is_toml_value(value)), _MISSING)
+            return next(
+                (value for value in values if try_toml_literal(value) is not None),
+                _MISSING,
+            )
         for branch in node.get("oneOf", node.get("anyOf", [])):
             value = self.sample(branch, resolved.ref_stack)
             if value is not _MISSING:
                 return value
-        types = node.get("type", [])
-        types = [types] if isinstance(types, str) else types
+        types = _types(node)
         if "object" in types or "properties" in node or "additionalProperties" in node:
             result = {}
             properties = node.get("properties", {})
@@ -164,8 +165,7 @@ class _Example:
             return lines + [
                 "# Unconstrained value." if node else "# This value is forbidden."
             ]
-        types = node.get("type", [])
-        types = [types] if isinstance(types, str) else types
+        types = _types(node)
         label = " | ".join(types) or (
             "union"
             if "oneOf" in node or "anyOf" in node
@@ -183,7 +183,7 @@ class _Example:
             lines.append("# Deprecated by this schema.")
         if "default" in node:
             lines.append(f"# Default (JSON): {canonical_json_key(node['default'])}")
-            if not is_toml_value(node["default"]):
+            if try_toml_literal(node["default"]) is None:
                 lines.append(
                     "# TOML cannot express this default; omit the key to keep it."
                 )
@@ -191,7 +191,7 @@ class _Example:
             lines += _comments(
                 f"Schema examples (JSON): {canonical_json_key(node['examples'])}"
             )
-        values = [node["const"]] if "const" in node else node.get("enum", [])
+        values = _allowed_values(node)
         if values:
             lines += _comments(
                 "Allowed values (JSON): "
@@ -214,11 +214,8 @@ class _Example:
                 choice = self.resolve(branch, resolved.ref_stack).node
                 if not isinstance(choice, dict):
                     continue
-                choice_values = (
-                    [choice["const"]] if "const" in choice else choice.get("enum", [])
-                )
                 title = ", ".join(
-                    canonical_json_key(v) for v in choice_values
+                    canonical_json_key(v) for v in _allowed_values(choice)
                 ) or canonical_json_key(choice.get("type", "object"))
                 lines += _comments(f"  {index}. {title}")
                 for description in self.descriptions(branch):
@@ -235,7 +232,7 @@ class _Example:
             return [f"# {label}: recursive or unconstrained item; see the schema."]
         lines = [f"# Item: {label}"] + self.annotations(original, None, refs)
         for key, child in sorted(node.get("properties", {}).items()):
-            lines += ["#", f"# Item field: {label}.{_key(key)}"]
+            lines += ["#", f"# Item field: {label}.{toml_key(key)}"]
             lines += self.annotations(
                 child, key in node.get("required", []), resolved.ref_stack
             )
@@ -251,7 +248,7 @@ class _Example:
                 )
             ):
                 lines += self.item_docs(
-                    child, f"{label}.{_key(key)}", resolved.ref_stack
+                    child, f"{label}.{toml_key(key)}", resolved.ref_stack
                 )
         if isinstance(node.get("additionalProperties"), dict):
             lines += self.item_docs(
@@ -296,7 +293,7 @@ class _Example:
             if active and not node.get("required"):
                 lines += [
                     "# Replace this empty object when enabling child keys below.",
-                    f"{_path(parts)} = {{}}",
+                    f"{toml_key(parts)} = {{}}",
                 ]
             lines.append("")
             for name, child in sorted(properties.items()):
@@ -311,11 +308,11 @@ class _Example:
                 name = "example"
                 while name in properties:
                     name += "_entry"
-                entry_path = _path(parts + (name,))
-                lines += [
-                    f"# Named entries: replace {_key(name)} in "
+                entry_path = toml_key(parts + (name,))
+                lines.append(
+                    f"# Named entries: replace {toml_key(name)} in "
                     f"{entry_path} with your own key."
-                ]
+                )
                 lines += self.walk(
                     additional, parts + (name,), False, False, resolved.ref_stack
                 )
@@ -323,9 +320,9 @@ class _Example:
 
         value = self.sample(original, refs)
         if value is not _MISSING:
-            if "default" not in node or not is_toml_value(node["default"]):
+            if "default" not in node or try_toml_literal(node["default"]) is None:
                 lines.append("# Example value; replace it to suit your setup.")
-            assignment = f"{_path(parts)} = {toml_literal(value)}"
+            assignment = f"{toml_key(parts)} = {toml_literal(value)}"
             lines += (
                 assignment.splitlines()
                 if active
@@ -341,7 +338,7 @@ class _Example:
             if sample is not _MISSING:
                 lines += _comments(f"Item example: {toml_literal(sample)}")
             lines += self.item_docs(
-                node["items"], f"{_path(parts)}[]", resolved.ref_stack
+                node["items"], f"{toml_key(parts)}[]", resolved.ref_stack
             )
         lines.append("")
         for kind in ("oneOf", "anyOf"):
@@ -350,10 +347,10 @@ class _Example:
                 if isinstance(choice, dict) and (
                     "properties" in choice or "additionalProperties" in choice
                 ):
-                    lines += [
-                        f"# Alternative {index} for {_path(parts)}: use these "
+                    lines.append(
+                        f"# Alternative {index} for {toml_key(parts)}: use these "
                         "child keys INSTEAD of the assignment above."
-                    ]
+                    )
                     lines += self.walk(
                         branch, parts, required, False, resolved.ref_stack
                     )
@@ -371,20 +368,16 @@ def generate_example_toml(
         "# Codex configuration example",
         f"# Version: {version}",
         f"# Tag: {tag}",
-        "# Generated from the versioned schema; descriptions and "
-        "defaults are schema data.",
+        "# Generated from the versioned schema; descriptions and defaults are schema data.",
         "# Optional settings (including their defaults) remain commented out.",
-        "# Dotted keys are independent of table headers: uncomment "
-        "only the keys you need.",
-        "# Required children of optional objects remain commented "
-        "until you enable that object.",
-        "# Values without defaults are illustrative, not inferred "
-        "Codex runtime defaults.",
+        "# Dotted keys are independent of table headers: uncomment only the keys you need.",
+        "# Required children of optional objects remain commented until you enable that object.",
+        "# Values without defaults are illustrative, not inferred Codex runtime defaults.",
         "# Alternatives are mutually exclusive examples; do not enable them all.",
         "# TOML has no null; omit null-default keys. Replace named 'example' entries.",
         "",
     ]
     for name, node in sorted(root.get("properties", {}).items()):
-        output += [f"# --- {_key(name)} ---"]
+        output += [f"# --- {toml_key(name)} ---"]
         output += renderer.walk(node, (name,), name in root.get("required", []), True)
     return "\n".join(output).rstrip() + "\n"

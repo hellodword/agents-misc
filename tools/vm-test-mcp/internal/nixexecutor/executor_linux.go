@@ -45,7 +45,6 @@ type Executor struct {
 	root                     *safefs.Root
 	db                       *state.DB
 	statfs                   func(string, *unix.Statfs_t) error
-	diskPaths                []string
 	groups, boot, invocation string
 	sessions                 map[string]*runtimeSession
 	closing                  bool
@@ -90,7 +89,7 @@ func New(cfg config.Executor) (*Executor, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &Executor{cfg: cfg, root: r, db: db, groups: groups, boot: strings.TrimSpace(string(boot)), invocation: invocation, sessions: map[string]*runtimeSession{}, ctx: ctx, cancel: cancel}
+	e := &Executor{cfg: cfg, root: r, db: db, statfs: unix.Statfs, groups: groups, boot: strings.TrimSpace(string(boot)), invocation: invocation, sessions: map[string]*runtimeSession{}, ctx: ctx, cancel: cancel}
 	e.mu.Lock()
 	err = e.recover()
 	e.mu.Unlock()
@@ -224,23 +223,9 @@ func (e *Executor) lookup(a Request) (*runtimeSession, error) {
 }
 
 func (e *Executor) checkDiskSpace() error {
-	statfs := e.statfs
-	if statfs == nil {
-		statfs = unix.Statfs
-	}
-	paths := e.diskPaths
-	if len(paths) == 0 {
-		paths = []string{e.root.Path, "/nix/store"}
-	}
-	// Only a synthetic state root with the default probes may lack a Nix store.
-	allowMissingStore := e.diskPaths == nil && e.statfs == nil && e.root.Path != config.ExecutorStateDir
-	for _, path := range paths {
+	for _, path := range []string{e.root.Path, "/nix/store"} {
 		var st unix.Statfs_t
-		err := statfs(path, &st)
-		if allowMissingStore && path == "/nix/store" && path != e.root.Path && errors.Is(err, unix.ENOENT) {
-			continue
-		}
-		if err != nil || st.Bsize <= 0 {
+		if err := e.statfs(path, &st); err != nil || st.Bsize <= 0 {
 			return wire.Fail("storage_pressure", "Cannot verify free space for executor state and the Nix store")
 		}
 		high, available := bits.Mul64(uint64(st.Bavail), uint64(st.Bsize))
