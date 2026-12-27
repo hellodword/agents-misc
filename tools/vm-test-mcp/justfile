@@ -24,6 +24,8 @@ nix-executor *args:
       --unit=vm-test-nix-executor.service \
       --service-type=exec --pty --wait --collect --expand-environment=no \
       --property=Delegate=yes --property=DelegateSubgroup=supervisor \
+      --property=MemoryHigh=60% --property=MemoryMax=75% \
+      --property=CPUWeight=40 --property=TasksMax=16384 \
       --property=KillMode=mixed --property=TimeoutStopSec=6min \
       --property=Restart=no --property=UMask=0077 \
       -- "$vm_test_package/bin/vm-test-nix-executor" \

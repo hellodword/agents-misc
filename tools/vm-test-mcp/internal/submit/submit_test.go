@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,186 @@ func TestGeneratedDriverLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated observer lifecycle: %v\n%s", err, output)
 	}
+}
+
+// Expose the generated build commands through drvPath so the package check can
+// execute them without building a VM or accessing a real Nix store.
+func adapterBuildCommands(t *testing.T) map[string]string {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expr := `let
+	  adapter = (` + Expression(strings.Repeat("a", 32)) + `);
+	  plain = {
+	    drvPath = "raw.drv";
+	    config.hostPkgs = {
+	      python3 = ` + nixString(filepath.Dir(filepath.Dir(python))) + `;
+	      lib.escapeShellArg = arg: "'" + arg + "'";
+	      runCommand = _: _: _: "/unused-observer";
+	    };
+	    overrideTestDerivation = override: {
+	      drvPath = (override {
+	        buildCommand = ''
+	          mv "$NIX_BUILD_TOP/driver-result.json" "$out/"
+	          echo "previous diagnostic" > "$out/driver-error.log"
+	          report="$out/upgrade-result.json"
+	          case "$REPORT" in
+	            missing) ;;
+	            symlink) echo "$VALID_REPORT" > "$NIX_BUILD_TOP/other"; ln -s "$NIX_BUILD_TOP/other" "$report" ;;
+	            dangling) ln -s "$NIX_BUILD_TOP/missing" "$report" ;;
+	            directory) mkdir "$report" ;;
+	            fifo) mkfifo "$report" ;;
+	            *) printf '%s\n' "$REPORT" > "$report" ;;
+	          esac
+	        '';
+	      }).buildCommand;
+	    };
+	  };
+	  rawCheck = plain // { upgradeWarnings = [ "allowed" ]; };
+	  strict = rawCheck // { inherit rawCheck; drvPath = "strict.drv"; upgrade = rawCheck; };
+	  wrapped = rawCheck // { rawCheck = wrapped; };
+	in builtins.mapAttrs (_: target: (adapter target).derivation) {
+	  inherit plain strict wrapped;
+	  upgrade = strict.upgrade;
+	  withoutList = plain // { rawCheck = plain; };
+	}`
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nix", "--extra-experimental-features", "nix-command", "eval", "--store", "dummy://", "--json", "--expr", expr)
+	cmd.Stderr = os.Stderr
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatal("evaluate adapter", err)
+	}
+	var commands map[string]string
+	if err := wire.Decode(data, &commands); err != nil {
+		t.Fatal(err)
+	}
+	return commands
+}
+
+func TestAdapterUpgradeResults(t *testing.T) {
+	if os.Getenv("VM_TEST_DRIVER_INTEGRATION") != "1" {
+		t.Skip("enabled by the vm-test-submit package check with Nix and Python")
+	}
+	commands := adapterBuildCommands(t)
+	const clean = `{"version":1,"mode":"upgrade","job":"example","required":"passed","warnings":[]}`
+	warned := strings.Replace(clean, "[]", `["allowed"]`, 1)
+	build := func(t *testing.T, top, target, report string, wantExit int) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "bash", "-eu", "-c", commands[target])
+		cmd.Env = append(os.Environ(), "out="+filepath.Join(top, "output"), "NIX_BUILD_TOP="+top, "REPORT="+report, "VALID_REPORT="+clean)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
+			t.Fatalf("expected build exit %d, got %v\n%s", wantExit, err, stderr.String())
+		}
+		return stderr.String()
+	}
+	for _, tc := range []struct {
+		name, target, report, initial, outcome string
+	}{
+		{"strict warning", "strict", warned, "passed", "failed"},
+		{"strict clean", "strict", clean, "passed", "passed"},
+		{"upgrade warning", "upgrade", warned, "passed", "passed"},
+		{"self reference", "wrapped", warned, "passed", "passed"},
+		{"no allowlist", "withoutList", warned, "passed", "passed"},
+		{"raw check missing", "withoutList", "missing", "passed", "failed"},
+		{"missing", "upgrade", "missing", "passed", "failed"},
+		{"symlink", "upgrade", "symlink", "passed", "failed"},
+		{"directory", "upgrade", "directory", "passed", "failed"},
+		{"fifo", "upgrade", "fifo", "passed", "failed"},
+		{"malformed", "upgrade", "{", "passed", "failed"},
+		{"non-object", "upgrade", "[]", "passed", "failed"},
+		{"extra key", "upgrade", strings.Replace(clean, "{", `{"extra":1,`, 1), "passed", "failed"},
+		{"missing key", "upgrade", strings.Replace(clean, `,"warnings":[]`, "", 1), "passed", "failed"},
+		{"boolean version", "upgrade", strings.Replace(clean, "1", "true", 1), "passed", "failed"},
+		{"unsupported version", "upgrade", strings.Replace(clean, "1", "2", 1), "passed", "failed"},
+		{"wrong mode", "upgrade", strings.Replace(clean, "upgrade", "strict", 1), "passed", "failed"},
+		{"blank job", "upgrade", strings.Replace(clean, "example", "  ", 1), "passed", "failed"},
+		{"required failed", "upgrade", strings.Replace(clean, "passed", "failed", 1), "passed", "failed"},
+		{"unknown warning", "upgrade", strings.Replace(warned, "allowed", "unknown", 1), "passed", "failed"},
+		{"blank warning", "withoutList", strings.Replace(clean, "[]", `[" "]`, 1), "passed", "failed"},
+		{"non-string warning", "withoutList", strings.Replace(clean, "[]", "[1]", 1), "passed", "failed"},
+		{"wrong warnings type", "upgrade", strings.Replace(clean, "[]", "{}", 1), "passed", "failed"},
+		{"unconfirmed", "strict", warned, "unconfirmed", "failed"},
+		{"timeout preserved", "strict", warned, "timed_out", "timed_out"},
+		{"plain", "plain", "missing", "passed", "passed"},
+		{"plain with report", "plain", warned, "passed", "passed"},
+		{"plain dangling link", "plain", "dangling", "passed", "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			top := t.TempDir()
+			out := filepath.Join(top, "output")
+			evidence := filepath.Join(top, "vm-test-evidence")
+			receipt := wire.NixTestResult{Version: 1, RunID: strings.Repeat("a", 32), Phase: "finished", Started: new(true), Outcome: tc.initial, Collection: wire.CollectionStatus{State: "complete"}}
+			original := filepath.Join(top, "driver-result.json")
+			if err := os.WriteFile(original, wire.JSON(receipt), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.outcome == "passed" {
+				build(t, top, tc.target, tc.report, 0)
+				if tc.report != "missing" {
+					report, err := os.ReadFile(filepath.Join(out, "upgrade-result.json"))
+					if err != nil || strings.TrimSpace(string(report)) != tc.report {
+						t.Fatal("report was not copied", string(report), err)
+					}
+				}
+				evidence = out
+			} else {
+				stderr := build(t, top, tc.target, tc.report, 1)
+				if !strings.Contains(stderr, "upgrade-result.json") {
+					t.Fatalf("missing validation error on stderr: %s", stderr)
+				}
+				if _, err := os.Lstat(out); !os.IsNotExist(err) {
+					t.Fatal("failed build published output", err)
+				}
+				log, err := os.ReadFile(filepath.Join(evidence, "driver-error.log"))
+				if err != nil || string(log) != "previous diagnostic\n"+stderr {
+					t.Fatal("missing appended validation error", string(log), err)
+				}
+			}
+			path := filepath.Join(evidence, "driver-result.json")
+			if tc.initial != tc.outcome {
+				if after, err := os.Stat(path); err != nil || os.SameFile(before, after) {
+					t.Fatal("driver receipt was not atomically replaced", err)
+				}
+			}
+			data, err := os.ReadFile(path)
+			receipt.Outcome = tc.outcome
+			var got wire.NixTestResult
+			if err != nil || wire.Decode(data, &got) != nil || !reflect.DeepEqual(got, receipt) {
+				t.Fatalf("unexpected driver receipt: %s (%v), want %+v", data, err, receipt)
+			}
+		})
+	}
+	t.Run("symlinked driver receipt", func(t *testing.T) {
+		top := t.TempDir()
+		target := filepath.Join(top, "other-receipt")
+		const original = `{"outcome":"passed"}`
+		if err := os.WriteFile(target, []byte(original), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(top, "driver-result.json")); err != nil {
+			t.Fatal(err)
+		}
+		build(t, top, "strict", warned, 1)
+		if link, err := os.Readlink(filepath.Join(top, "vm-test-evidence", "driver-result.json")); err != nil || link != target {
+			t.Fatal("replaced receipt symlink", link, err)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != original {
+			t.Fatal("modified receipt symlink target", string(data), err)
+		}
+	})
 }
 
 func TestCacheUploadReportsServerRejectionAndBoundsResponse(t *testing.T) {

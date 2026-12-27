@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const minFreeDiskBytes uint64 = 40 << 30
+
 type runtimeSession struct {
 	artifacts     sync.Mutex
 	killAttempted bool
@@ -41,6 +44,8 @@ type Executor struct {
 	cfg                      config.Executor
 	root                     *safefs.Root
 	db                       *state.DB
+	statfs                   func(string, *unix.Statfs_t) error
+	diskPaths                []string
 	groups, boot, invocation string
 	sessions                 map[string]*runtimeSession
 	closing                  bool
@@ -218,6 +223,34 @@ func (e *Executor) lookup(a Request) (*runtimeSession, error) {
 	return r, nil
 }
 
+func (e *Executor) checkDiskSpace() error {
+	statfs := e.statfs
+	if statfs == nil {
+		statfs = unix.Statfs
+	}
+	paths := e.diskPaths
+	if len(paths) == 0 {
+		paths = []string{e.root.Path, "/nix/store"}
+	}
+	// Only a synthetic state root with the default probes may lack a Nix store.
+	allowMissingStore := e.diskPaths == nil && e.statfs == nil && e.root.Path != config.ExecutorStateDir
+	for _, path := range paths {
+		var st unix.Statfs_t
+		err := statfs(path, &st)
+		if allowMissingStore && path == "/nix/store" && path != e.root.Path && errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil || st.Bsize <= 0 {
+			return wire.Fail("storage_pressure", "Cannot verify free space for executor state and the Nix store")
+		}
+		high, available := bits.Mul64(uint64(st.Bavail), uint64(st.Bsize))
+		if high == 0 && available < minFreeDiskBytes {
+			return wire.Fail("storage_pressure", "New sessions require at least 40 GiB free on both executor storage and the Nix store")
+		}
+	}
+	return nil
+}
+
 func (e *Executor) Call(method string, a Request) (any, error) {
 	if oneOf(method, "evidence_list", "evidence_release") {
 		return e.artifactCall(method, a)
@@ -263,6 +296,9 @@ func (e *Executor) Call(method string, a Request) (any, error) {
 			if !old.session.Resources.Released() {
 				return nil, wire.Fail("resource_busy", "Executor is still responsible for an existing session")
 			}
+		}
+		if err := e.checkDiskSpace(); err != nil {
+			return nil, err
 		}
 		id, now := wire.ID(), time.Now().UTC()
 		s := &Session{ID: id, ExecutorInstance: e.db.InstanceID, WorkerInstance: a.WorkerInstance, TaskID: a.TaskID, BootID: e.boot, Invocation: e.invocation, Group: filepath.Join(e.groups, "job-"+id), Created: now, Deadline: a.Deadline.UTC(), Resources: wire.NixResources{State: "owned", SessionID: id, ExecutorInstance: e.db.InstanceID, Observed: &now}}

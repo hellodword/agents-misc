@@ -88,6 +88,8 @@ cleanup failures can include `node_id`, `cause` or `last_error`. Stable codes in
 then recover explicitly when appropriate) from `endpoint_limit` (128 active
 endpoints per lab; closing an endpoint releases capacity). `resource_busy` means capacity such as ports or guest
 session slots could not be obtained within the call budget.
+`storage_pressure` covers unavailable or over-budget evidence storage at the
+controller and the executor's separate 40 GiB free-space check for new sessions.
 Nix worker rejections retain their original structured code and details, with
 `boundary: nix_worker`, method and HTTP status. An unconfirmed response is an
 execution observation failure requiring reconciliation of the existing task;
@@ -346,6 +348,27 @@ leaves the test outcome `unconfirmed`. Process status retains the actual client
 exit independently. Recovery can establish the assertion conclusion after an
 interrupted observation while preserving its recorded termination.
 
+After the driver runs, `adapter.nix` requires `upgrade-result.json` for targets
+with `rawCheck` or `upgradeWarnings`. It also validates the file whenever present
+on an ordinary target. The file must be regular and cannot be a symlink. Its
+JSON object has exactly five fields.
+
+| Field      | Requirement                                                        |
+| ---------- | ------------------------------------------------------------------ |
+| `version`  | Integer `1`                                                        |
+| `mode`     | `"upgrade"`                                                        |
+| `job`      | Nonblank string                                                    |
+| `required` | `"passed"`                                                         |
+| `warnings` | Array of nonblank strings, each in `upgradeWarnings` when declared |
+
+A strict target has a `rawCheck` with a different `drvPath` and requires
+`warnings == []`. The `.upgrade` target can report permitted warnings, including
+when its `rawCheck` has the same `drvPath`. Validation failure appends the reason
+to `driver-error.log`, prints it to stderr and fails the build before output
+publication. The adapter atomically changes `passed` or `unconfirmed` to
+`failed` in a regular `driver-result.json`, preserving the other fields so
+the worker recovers the failed conclusion from `keep-failed` evidence.
+
 Before driver cleanup, one collector shares 30 seconds across nodes and records each
 result as it arrives. `driver-diagnostics.json` reports each node's state. Running
 nodes also have screenshot and guest items. The guest item is `unavailable` during
@@ -392,6 +415,17 @@ The configured worker UID, executable, grace period and release budget stay fixe
 until restart. Executor state lives at `/var/lib/vm-test-nix-executor` and its
 control socket is `/run/vm-test-nix-executor/control.sock`. These fixed paths
 remain under root control independently of configuration-file ownership.
+`just nix-executor` sets `MemoryHigh=60%`, `MemoryMax=75%`, `CPUWeight=40` and
+`TasksMax=16384` on the service cgroup shared by the supervisor and its sessions.
+
+For a new worker/task identity, executor `create` requires at least 40 GiB of
+available space on each filesystem backing the state directory and `/nix/store`.
+Low space or a failed measurement returns `storage_pressure` before writing
+a session receipt or creating the build directory or cgroup. A repeated
+`create` for a recorded identity returns its existing receipt. Space checks
+do not gate `describe`, `status`, `extend`, `stop`, `evidence_list` or
+`evidence_release`. Stopping an unknown task still seals it as `never_admitted`.
+
 Session intent is durable before process creation. Deadlines are persisted at the
 executor, extend monotonically within 24h, and never reopen a stopped session.
 The dedicated daemon uses the local shared store with forced-untrusted clients;

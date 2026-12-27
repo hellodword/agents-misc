@@ -293,8 +293,8 @@ administrative trust boundary. Runtime worker requests cannot change the policy.
 The `just nix-executor` development recipe uses the workspace configuration for
 local operator sessions. Bind production services to a root-owned path such as
 `/etc/vm-test-mcp/config.yaml`. Host resource exhaustion is outside the service
-security boundary. Configure any required per-session memory and PID ceilings
-at the host level in addition to daemon limits and disk quotas.
+security boundary. Apply the executor's service cgroup limits to production
+units as described under [Service supervision](#service-supervision).
 
 The executor stores state at `/var/lib/vm-test-nix-executor` and listens at
 `/run/vm-test-nix-executor/control.sock`. Both paths are fixed, and the worker
@@ -358,12 +358,17 @@ nix copy --from https://cache.nixos.org --to daemon /nix/store/STORE_PATH
 ```
 
 Choose daemon `max-jobs` and `cores` from available CPU/RAM. They control build
-scheduling and parallelism hints, not strict per-task resource isolation.
-Controller/worker process limits do not constrain daemon-owned builders; limits
-on the shared daemon also affect unrelated host builds. Ordinary KVM builds must
-participate in the administrator's scheduling policy. Finish competing manually
-started virtualization before using this scheduler; MCP leaves unrelated VMs
-under their administrator's control.
+scheduling and parallelism hints. The executor service cgroup covers the
+supervisor, private Nix daemons, builders and QEMU processes. The controller,
+worker and shared host daemon run separately. Finish competing manually started
+virtualization before using this scheduler.
+
+Keep at least **40 GiB free** on each filesystem backing
+`/var/lib/vm-test-nix-executor` and `/nix/store`. Before admitting a new session,
+the executor checks available blocks on both paths. If space is low or cannot
+be measured, `create` returns `storage_pressure` without recording a session.
+Check both mounts and their available space. Session controls and evidence
+handoff remain available while you recover space.
 
 ## Service supervision
 
@@ -376,8 +381,10 @@ just serve
 ```
 
 `just nix-executor` builds as the current ordinary account, then explicitly runs
-`sudo systemd-run` with the complete transient-service properties documented in
-[Start and use](README.md#start-and-use). Its PTY stays attached. Ctrl+C starts
+`sudo -- systemd-run` with `MemoryHigh=60%`, `MemoryMax=75%`, `CPUWeight=40`
+and `TasksMax=16384` for the entire transient service. The CPU weight sets a
+relative share under contention. See [Start and use](README.md#start-and-use)
+for delegation and shutdown properties. Its PTY stays attached. Ctrl+C starts
 executor shutdown, bounded by its five-minute release budget plus five seconds
 for shutdown completion. `systemctl stop vm-test-nix-executor.service` uses the
 service's independent six-minute stop budget and mixed termination policy.
@@ -472,6 +479,12 @@ finish first. Each executor session has its own build directory and enables
 driver-evidence files by opaque identity, then the controller verifies and publishes
 them. Acknowledgement releases the session build directory. Successful output links
 also survive a lost worker response and supply the original evidence on recovery.
+
+For upgrade checks, inspect `upgrade-result.json` and `driver-error.log`.
+`adapter.nix` requires a regular version 1 report with `required` set to
+`passed`. Strict targets require `warnings == []`. A `.upgrade` target may
+report declared warnings. A validation failure stops output publication and
+changes a passed or unconfirmed driver receipt to failed before evidence handoff.
 
 VirtualBox diagnostic events retain captured files before publication. An ended
 lab with blocked evidence uses the same `execution_recover` evidence scope.

@@ -13,8 +13,9 @@ creates a private Nix daemon endpoint and delegated cgroup for each job, using
 the existing host store. Administrator configuration, these processes, VirtualBox
 isolation and the Nix sandbox form the trusted boundary. Requests, uploads
 and test code are untrusted. Guest escapes through VirtualBox vulnerabilities
-and host resource exhaustion are outside this security boundary. The daemon
-and storage quotas provide no per-session memory or PID ceiling.
+and host resource exhaustion are outside this security boundary. The executor
+and its session descendants share one service cgroup's memory limits, CPU
+weight and task ceiling.
 
 ## Build and prepare
 
@@ -89,12 +90,20 @@ trusts this configuration when invoking sudo; edits take effect after restart.
 It requires systemd 254+, cgroup v2 and delegated cgroup support. Its recipe uses
 `systemd-run --service-type=exec --pty --wait --collect`, `Delegate=yes`,
 `DelegateSubgroup=supervisor`, `KillMode=mixed`, `TimeoutStopSec=6min`, `Restart=no`
-and `UMask=0077`. No permanent unit is installed. `--collect` removes transient
+and `UMask=0077`. `just nix-executor` sets `MemoryHigh=60%`, `MemoryMax=75%`,
+`CPUWeight=40` and `TasksMax=16384` on the transient service.
+No permanent unit is installed. `--collect` removes transient
 unit metadata; executor records remain in its private state directory. Ctrl+C
 runs bounded session shutdown; abnormal MainPID exit lets systemd terminate the
 service's remaining processes. Restart reconciles the durable session receipts.
 From `tools/vm-test-mcp`, use `just serve`, `just nix-executor`, `just nix-worker`
 and `just nixos-test`.
+
+Each new executor session requires at least **40 GiB free** on each filesystem
+hosting `/var/lib/vm-test-nix-executor` and `/nix/store`. Insufficient space or a
+failed check returns `storage_pressure` before the executor records a session.
+Existing sessions and evidence cleanup remain available. This admission floor
+is independent of the controller's evidence budget.
 
 For an installed package, the equivalent service commands are:
 
@@ -415,6 +424,13 @@ Nix client exits remain process observations. `execution.test` supplies the driv
 outcome. Failure before the build phase records `test_started: false`; an unavailable
 driver receipt records `test_started: null` and an unconfirmed test outcome.
 
+`adapter.nix` verifies `upgrade-result.json` before publishing the build output.
+Strict upgrade checks require `warnings == []`. A `.upgrade` target can report
+warnings declared by the test. Both require a valid version 1 report with
+`required` set to `passed`. Ordinary tests can omit the file. A validation failure
+appears in `driver-error.log` and changes a passed or unconfirmed driver receipt
+to failed in the retained evidence.
+
 The executor retains each job’s build directory with `keep-failed`, seals it after
 its cgroup is empty, and exposes task-bound ordinary-file evidence. The worker
 indexes successful outputs and retained failed evidence. Each handoff attempt has
@@ -439,7 +455,8 @@ sockets. They run Go vet, the race detector and supervisor cross compilation.
 SQLite extension loading is compiled out with `sqlite_omit_load_extension`.
 The standalone client package evaluates its generated observer through Nix and
 runs the locked NixOS driver through success, assertion failure, initialization
-failure and global timeout.
+failure and global timeout. It also executes the adapter's generated build
+commands for strict, `.upgrade` and ordinary targets.
 SDK ABI tests load a synthetic C API library. Router builds inspect EFI boot content, squashfs, initialization units and bundled tools. These checks are implementation evidence;
 complete [real-host acceptance](preparation.md#acceptance) after setup.
 
