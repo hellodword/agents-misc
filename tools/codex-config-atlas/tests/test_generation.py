@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
+import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from functools import cache
 from itertools import combinations_with_replacement
 from pathlib import Path
 from unittest.mock import patch
@@ -14,8 +20,10 @@ import tomlkit
 from codex_config_atlas.atomic_output import build_directory_atomically
 from codex_config_atlas.build_data import build_data
 from codex_config_atlas.build_site import build_site
+from codex_config_atlas.cli import main
 from codex_config_atlas.json_value import canonical_json_key
 from codex_config_atlas.registry import (
+    RegistryEntry,
     json_load,
     list_entries,
     load_manifest,
@@ -65,27 +73,70 @@ class HistoricalGenerationTests(unittest.TestCase):
             for entry in cls.entries
         }
 
+    @classmethod
+    @cache
+    def render(cls, entry: RegistryEntry, mode: str) -> str:
+        # Feed the same generated documents to the parser, opt-in and Ajv checks.
+        schema = json_load(SCHEMAS / entry.schema_path)
+        metadata = json_load(SCHEMAS / entry.metadata_path)
+        args = entry.version, entry.tag, metadata["schemaUrl"]
+        if mode == "example":
+            return generate_example_toml(*args, schema)
+        return generate_toml(*args, cls.fields[entry.version], mode, schema=schema)
+
     def test_every_historical_schema_generates_stable_parseable_toml(self) -> None:
         for entry in self.entries:
+            schema = json_load(SCHEMAS / entry.schema_path)
             metadata = json_load(SCHEMAS / entry.metadata_path)
+            configs = {}
             for mode in ("default", "reference"):
                 with self.subTest(version=entry.version, mode=mode):
-                    first = generate_toml(
-                        entry.version,
-                        entry.tag,
-                        metadata["schemaUrl"],
-                        self.fields[entry.version],
-                        mode,
-                    )
+                    first = self.render(entry, mode)
                     second = generate_toml(
                         entry.version,
                         entry.tag,
                         metadata["schemaUrl"],
                         list(reversed(self.fields[entry.version])),
                         mode,
+                        schema=schema,
                     )
                     self.assertEqual(first, second)
                     tomlkit.parse(first)
+                    configs[mode] = tomllib.loads(first)
+            with self.subTest(version=entry.version):
+                self.assertEqual(configs["default"], configs["reference"])
+
+    def test_ajv_validates_every_historical_mode(self) -> None:
+        node = shutil.which("node")
+        if (
+            not node
+            or subprocess.run(
+                [node, "-e", "require('ajv'); require('ajv-formats')"],
+                cwd=TOOL_ROOT / "tests",
+                check=False,
+                capture_output=True,
+            ).returncode
+        ):
+            message = (
+                "Node.js with ajv and ajv-formats is required for schema validation"
+            )
+            if os.environ.get("ATLAS_REQUIRE_AJV") == "1":
+                self.fail(message)
+            self.skipTest(message)
+
+        configs = {
+            entry.version: {
+                mode: tomllib.loads(self.render(entry, mode))
+                for mode in ("default", "reference", "example")
+            }
+            for entry in self.entries
+        }
+        subprocess.run(
+            [node, TOOL_ROOT / "tests/validate_toml.cjs", SCHEMAS],
+            input=json.dumps(configs),
+            text=True,
+            check=True,
+        )
 
     def test_every_historical_version_pair_can_be_compared(self) -> None:
         versions = [entry.version for entry in self.entries]
@@ -107,9 +158,7 @@ class HistoricalGenerationTests(unittest.TestCase):
             with self.subTest(version=entry.version):
                 schema = json_load(SCHEMAS / entry.schema_path)
                 metadata = json_load(SCHEMAS / entry.metadata_path)
-                output = generate_example_toml(
-                    entry.version, entry.tag, metadata["schemaUrl"], schema
-                )
+                output = self.render(entry, "example")
                 validate_registry_example(output, schema, metadata)
                 for field in self.fields[entry.version]:
                     if field["hasDefault"]:
@@ -134,11 +183,18 @@ class HistoricalGenerationTests(unittest.TestCase):
             site = root / "site"
 
             build_data(SCHEMAS, self.current_version, self.min_version, data)
+            self.assertEqual(
+                (data / ".atlas-generated").read_text(), "codex-config-atlas\n"
+            )
             first_data = tree_digest(data)
             build_data(SCHEMAS, self.current_version, self.min_version, data)
             self.assertEqual(tree_digest(data), first_data)
 
             build_site(STATIC, data, site)
+            self.assertEqual(
+                (site / ".atlas-generated").read_text(), "codex-config-atlas\n"
+            )
+            self.assertTrue((site / ".nojekyll").is_file())
             first_site = tree_digest(site)
             build_site(STATIC, data, site)
             self.assertEqual(tree_digest(site), first_site)
@@ -184,6 +240,107 @@ class HistoricalGenerationTests(unittest.TestCase):
             self.assertEqual(leftovers, [])
 
 
+class GeneratedOutputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.schemas = self.root / "schemas"
+        self.sync("0.129.0")
+        self.builders = (
+            (build_data, (self.schemas, "0.129.0", "0.129.0")),
+            (build_site, (STATIC, self.schemas)),
+        )
+
+    def sync(self, version: str) -> None:
+        with (
+            patch("codex_config_atlas.cli._resolve_tag_commit", return_value="c" * 40),
+            patch(
+                "codex_config_atlas.cli._fetch_schema",
+                return_value=b'{"type":"object"}',
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                main(
+                    [
+                        "sync-schema",
+                        "--schemas",
+                        str(self.schemas),
+                        "--version",
+                        version,
+                    ]
+                ),
+                0,
+            )
+
+    def test_sync_replaces_unmarked_registry_without_marking_it(self) -> None:
+        self.assertFalse((self.schemas / ".atlas-generated").exists())
+        self.sync("0.130.0")
+        self.assertEqual(
+            [e.version for e in list_entries(load_manifest(self.schemas))],
+            ["0.129.0", "0.130.0"],
+        )
+        self.assertEqual(list(self.schemas.rglob(".atlas-generated")), [])
+
+    def test_builders_accept_empty_directories_and_replace_marked_outputs(self) -> None:
+        for build, args in self.builders:
+            with self.subTest(build=build.__name__):
+                out = self.root / build.__name__
+                out.mkdir()
+                build(*args, out)
+                marker = out / ".atlas-generated"
+                self.assertEqual(marker.read_text(), "codex-config-atlas\n")
+                (out / "stale").touch()
+                build(*args, out)
+                self.assertFalse((out / "stale").exists())
+                self.assertTrue(marker.is_file())
+
+    def test_builders_leave_unowned_targets_untouched(self) -> None:
+        unmarked = self.root / "unmarked"
+        unmarked.mkdir()
+        sentinel = unmarked / "keep"
+        sentinel.write_text("keep this file")
+        linked_marker = self.root / "linked-marker"
+        linked_marker.mkdir()
+        (linked_marker / ".atlas-generated").symlink_to(sentinel)
+        directory_marker = self.root / "directory-marker"
+        (directory_marker / ".atlas-generated").mkdir(parents=True)
+        empty = self.root / "empty"
+        empty.mkdir()
+        link = self.root / "link"
+        link.symlink_to(empty)
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "absent")
+        before = tree_digest(self.root)
+        for build, args in self.builders:
+            for target in (
+                unmarked,
+                sentinel,
+                linked_marker,
+                directory_marker,
+                link,
+                dangling,
+            ):
+                with self.subTest(build=build.__name__, target=target.name):
+                    with self.assertRaises(ValueError):
+                        build(*args, target)
+                    self.assertEqual(tree_digest(self.root), before)
+                    self.assertTrue((linked_marker / ".atlas-generated").is_symlink())
+
+    def test_cli_does_not_resolve_output_symlinks_before_checking(self) -> None:
+        out = self.root / "link"
+        real = self.root / "real"
+        real.mkdir()
+        out.symlink_to(real)
+        for args in (
+            ["build-data", "--schemas", str(self.schemas)],
+            ["build-site", "--static", str(STATIC), "--data", str(self.schemas)],
+        ):
+            with self.subTest(command=args[0]), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main([*args, "--out", str(out)]), 1)
+                self.assertIn("symlink", err.getvalue())
+                self.assertEqual(list(real.iterdir()), [])
+
+
 class DirectoryReplacementTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -208,6 +365,14 @@ class DirectoryReplacementTests(unittest.TestCase):
         self.disable_exchange()
         self.assertIsNone(build_directory_atomically(self.output, self.populate))
         self.assertEqual((self.output / "value").read_text(), "after")
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_unmarked_output_rejected_before_populating(self) -> None:
+        with self.assertRaisesRegex(ValueError, ".atlas-generated"):
+            build_directory_atomically(
+                self.output, self.fail, marker=".atlas-generated"
+            )
+        self.assertEqual((self.output / "value").read_text(), "before")
         self.assertEqual(list(self.root.iterdir()), [self.output])
 
     def test_failed_install_restores_original_and_removes_candidate(self) -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .atomic_output import build_directory_atomically
+from .atomic_output import GENERATED_MARKER, build_directory_atomically
 from .registry import (
     RegistryEntry,
     ensure_supported_version,
@@ -103,4 +103,4 @@ def build_data(
             },
         )
 
-    build_directory_atomically(out_dir, populate)
+    build_directory_atomically(out_dir, populate, marker=GENERATED_MARKER)

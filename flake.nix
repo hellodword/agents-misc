@@ -79,6 +79,7 @@
       checks = import ./nix/checks.nix {
         inherit
           lib
+          pkgsFor
           codexConfigAtlasFor
           supportedSystems
           vmTestFor

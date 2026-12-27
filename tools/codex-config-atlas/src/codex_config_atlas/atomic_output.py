@@ -8,6 +8,8 @@ import warnings
 from collections.abc import Callable
 from pathlib import Path
 
+GENERATED_MARKER = ".atlas-generated"
+
 
 def _replace_with_backup(candidate: Path, target: Path) -> Path:
     backup = Path(tempfile.mkdtemp(prefix=f".{target.name}-backup-", dir=target.parent))
@@ -64,8 +66,26 @@ def replace_directory(candidate: Path, target: Path) -> Path | None:
 def build_directory_atomically(
     target: Path,
     populate: Callable[[Path], None],
+    *,
+    marker: str | None = None,
 ) -> Path | None:
-    target = target.resolve()
+    raw_target = Path(target)
+    if marker is not None:
+        if raw_target.is_symlink():
+            raise ValueError(f"refusing to replace output symlink: {raw_target}")
+        if raw_target.exists():
+            if not raw_target.is_dir():
+                raise ValueError(f"output is not a directory: {raw_target}")
+            marker_path = raw_target / marker
+            if any(raw_target.iterdir()) and (
+                marker_path.is_symlink() or not marker_path.is_file()
+            ):
+                raise ValueError(
+                    f"refusing to replace non-empty directory without a regular "
+                    f"{marker} file: {raw_target}"
+                )
+
+    target = raw_target.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     candidate = Path(
         tempfile.mkdtemp(prefix=f".{target.name}-generate-", dir=target.parent)
@@ -73,6 +93,8 @@ def build_directory_atomically(
     retained_old: Path | None = None
     try:
         populate(candidate)
+        if marker is not None:
+            (candidate / marker).write_text("codex-config-atlas\n", encoding="utf-8")
         retained_old = replace_directory(candidate, target)
         if retained_old is not None:
             warnings.warn(

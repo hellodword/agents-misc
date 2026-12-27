@@ -40,7 +40,7 @@ def _path(parts: tuple[str, ...]) -> str:
     return ".".join(_key(part) for part in parts)
 
 
-def _literal(value: Any) -> str:
+def toml_literal(value: Any) -> str:
     # tomlkit.item(dict/list[dict]) produces tables / arrays of tables, which
     # cannot be used on the right-hand side of an assignment.
     if value is None:
@@ -49,20 +49,20 @@ def _literal(value: Any) -> str:
         return (
             "{ "
             + ", ".join(
-                f"{_key(key)} = {_literal(value[key])}" for key in sorted(value)
+                f"{_key(key)} = {toml_literal(value[key])}" for key in sorted(value)
             )
             + " }"
             if value
             else "{}"
         )
     if isinstance(value, list):
-        return "[" + ", ".join(_literal(element) for element in value) + "]"
+        return "[" + ", ".join(toml_literal(element) for element in value) + "]"
     return item(value).as_string()
 
 
-def _representable(value: Any) -> bool:
+def is_toml_value(value: Any) -> bool:
     try:
-        _literal(value)
+        toml_literal(value)
         return True
     except (ValueError, ConvertError, InvalidStringError):
         return False
@@ -112,11 +112,11 @@ class _Example:
         for value in ([node["default"]] if "default" in node else []) + node.get(
             "examples", []
         ):
-            if _representable(value):
+            if is_toml_value(value):
                 return value
         values = [node["const"]] if "const" in node else node.get("enum", [])
         if values:
-            return next((value for value in values if _representable(value)), _MISSING)
+            return next((value for value in values if is_toml_value(value)), _MISSING)
         for branch in node.get("oneOf", node.get("anyOf", [])):
             value = self.sample(branch, resolved.ref_stack)
             if value is not _MISSING:
@@ -183,7 +183,7 @@ class _Example:
             lines.append("# Deprecated by this schema.")
         if "default" in node:
             lines.append(f"# Default (JSON): {canonical_json_key(node['default'])}")
-            if not _representable(node["default"]):
+            if not is_toml_value(node["default"]):
                 lines.append(
                     "# TOML cannot express this default; omit the key to keep it."
                 )
@@ -323,9 +323,9 @@ class _Example:
 
         value = self.sample(original, refs)
         if value is not _MISSING:
-            if "default" not in node or not _representable(node["default"]):
+            if "default" not in node or not is_toml_value(node["default"]):
                 lines.append("# Example value; replace it to suit your setup.")
-            assignment = f"{_path(parts)} = {_literal(value)}"
+            assignment = f"{_path(parts)} = {toml_literal(value)}"
             lines += (
                 assignment.splitlines()
                 if active
@@ -339,7 +339,7 @@ class _Example:
         if isinstance(node.get("items"), dict):
             sample = self.sample(node["items"], resolved.ref_stack)
             if sample is not _MISSING:
-                lines += _comments(f"Item example: {_literal(sample)}")
+                lines += _comments(f"Item example: {toml_literal(sample)}")
             lines += self.item_docs(
                 node["items"], f"{_path(parts)}[]", resolved.ref_stack
             )

@@ -28,7 +28,10 @@ lib.genAttrs supportedSystems (
           pkgs.nodejs_24
           pkgs.ruff
           (pkgs.python3.withPackages (pythonPackages: [
+            pythonPackages.jsonschema
             pythonPackages.packaging
+            pythonPackages.referencing
+            pythonPackages.rfc3986-validator
             pythonPackages.tomlkit
             pythonPackages.playwright
           ]))

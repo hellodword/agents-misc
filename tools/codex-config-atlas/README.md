@@ -95,6 +95,12 @@ The CLI exposes these subcommands:
 you supply `--current-version`. With no registry selected, the packaged
 `current` command prints the version bundled by Nix.
 
+Only `build-data` and `build-site` mark their output with `.atlas-generated`.
+Use a missing or empty output directory for the first build. Rebuilding replaces
+the entire directory and requires a regular marker file if the directory is
+nonempty. The commands reject symlinks at the output or marker path. Schema sync
+uses the registry's own replacement checks.
+
 Machine-readable output and generated content are written to stdout or the
 requested `--out` path. Diagnostics are written to stderr and failures return a
 non-zero exit status. `sync-releases` and `sync-schema` are the only commands
@@ -108,6 +114,16 @@ is breaking-like and adding values is compatible.
 Schema diffs omit a `profiles.<name>.<path>` event only when the corresponding
 `<path>` event has the same semantic change. Profile-only changes and profile
 changes with different values or field metadata remain visible.
+
+### Generated configuration
+
+`gen-toml --mode default` and `--mode reference` produce the same active
+configuration. Atlas checks the tree of TOML defaults against the selected
+schema, omitting incomplete objects and ambiguous union alternatives.
+`reference` also documents inactive fields and comments out table headers
+with no active assignments. Atlas fails generation if required root fields
+cannot be satisfied. The Nix checks parse all three modes with `tomllib`
+and validate each result against its registered schema with Ajv.
 
 ### Annotated configuration examples
 

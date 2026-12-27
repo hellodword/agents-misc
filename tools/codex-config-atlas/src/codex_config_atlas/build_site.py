@@ -3,7 +3,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from .atomic_output import build_directory_atomically
+from .atomic_output import GENERATED_MARKER, build_directory_atomically
 
 
 def build_site(static_dir: Path, data_dir: Path, out_dir: Path) -> None:
@@ -25,4 +25,4 @@ def build_site(static_dir: Path, data_dir: Path, out_dir: Path) -> None:
         shutil.copytree(data_dir, candidate / "data")
         (candidate / ".nojekyll").write_text("")
 
-    build_directory_atomically(out_dir, populate)
+    build_directory_atomically(out_dir, populate, marker=GENERATED_MARKER)

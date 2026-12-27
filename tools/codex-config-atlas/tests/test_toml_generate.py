@@ -43,6 +43,213 @@ def field(
 
 
 class TomlGenerationTests(unittest.TestCase):
+    def assert_active_config(self, schema, expected):
+        fields = normalize_schema(schema)
+        outputs = {}
+        for mode in ("default", "reference"):
+            with self.subTest(mode=mode):
+                args = "1", "tag", "https://example.invalid"
+                output = generate_toml(*args, fields, mode, schema=schema)
+                self.assertEqual(
+                    output,
+                    generate_toml(*args, fields[::-1], mode, schema=schema),
+                )
+                self.assertEqual(tomllib.loads(output), expected)
+                outputs[mode] = output
+        return outputs
+
+    def test_comment_only_sections_never_create_tables_without_schema(self):
+        fields = [field("empty.name"), field("empty.nested.value", default=None)]
+        for mode in ("default", "reference"):
+            output = generate_toml("1", "tag", "url", fields, mode)
+            self.assertEqual(tomllib.loads(output), {})
+            self.assertIn("# [empty.nested]", output.splitlines())
+            self.assertIn("# default: null", output)
+            if mode == "reference":
+                self.assertIn("# [empty]", output.splitlines())
+                self.assertIn('# name = "..."', output)
+
+    def test_missing_required_siblings_prune_map_entries_and_empty_ancestors(self):
+        schema = {
+            "definitions": {
+                "Auth": {
+                    "required": ["command"],
+                    "properties": {
+                        "command": {"type": "string", "default": None},
+                        "args": {"type": "array", "default": []},
+                    },
+                }
+            },
+            "properties": {
+                "servers": {
+                    "additionalProperties": {
+                        "required": ["auth"],
+                        "properties": {
+                            "auth": {"allOf": [{"$ref": "#/definitions/Auth"}]},
+                            "enabled": {"default": True},
+                        },
+                    },
+                },
+                "nested": {"properties": {"auth": {"$ref": "#/definitions/Auth"}}},
+                "kept": {
+                    "default": {},
+                    "properties": {"auth": {"$ref": "#/definitions/Auth"}},
+                },
+                "valid": {
+                    "properties": {
+                        "auth": {"$ref": "#/definitions/Auth"},
+                        "enabled": {"default": False},
+                    }
+                },
+            },
+        }
+        outputs = self.assert_active_config(
+            schema, {"kept": {}, "valid": {"enabled": False}}
+        )
+        for output in outputs.values():
+            self.assertIn("# [servers.example.auth]", output.splitlines())
+            self.assertIn("# default: null", output)
+            self.assertIn("[valid]", output.splitlines())
+        reference = outputs["reference"]
+        self.assertIn("# [servers.example]", reference.splitlines())
+        self.assertIn("# args = []", reference)
+        self.assertIn('# command = "..."', reference)
+        self.assertIn("# enabled = true", reference)
+
+    def test_project_only_unambiguous_union_defaults(self):
+        def branch(name, *required):
+            return {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {name: {"default": True}},
+                "required": [name, *required],
+            }
+
+        for keyword in ("oneOf", "anyOf"):
+            with self.subTest(keyword=keyword):
+                schema = {
+                    "definitions": {"Left": branch("left", "missing")},
+                    "properties": {
+                        "conflict": {keyword: [branch("a"), branch("b")]},
+                        "unique": {
+                            keyword: [{"$ref": "#/definitions/Left"}, branch("right")]
+                        },
+                        "impossible": {
+                            keyword: [branch("a", "missing"), branch("b", "missing")]
+                        },
+                    },
+                }
+                outputs = self.assert_active_config(schema, {"unique": {"right": True}})
+                reference = outputs["reference"].splitlines()
+                self.assertIn("# [conflict]", reference)
+                self.assertIn("# [impossible]", reference)
+                self.assertIn("[unique]", reference)
+                self.assertIn("# left = true", reference)
+                self.assertIn("right = true", reference)
+
+    def test_one_of_requires_exactly_one_match_and_any_of_allows_overlap(self):
+        branches = [{"properties": {"a": {"default": 1}}}, {"type": "object"}]
+        schema = {
+            "properties": {"one": {"oneOf": branches}, "any": {"anyOf": branches}}
+        }
+        self.assert_active_config(schema, {"any": {"a": 1}})
+
+    def test_projection_removes_competing_keys_even_in_open_branches(self):
+        schema = {
+            "properties": {
+                "choice": {
+                    "oneOf": [
+                        {
+                            "properties": {"a": {"default": 1}},
+                            "required": ["a"],
+                            "not": {"required": ["b"]},
+                        },
+                        {
+                            "properties": {"b": {"default": 2}},
+                            "required": ["b", "missing"],
+                        },
+                    ]
+                }
+            }
+        }
+        self.assert_active_config(schema, {"choice": {"a": 1}})
+
+    def test_scalar_union_default_cannot_collide_with_child_table(self):
+        branches = [
+            {"const": "off"},
+            {
+                "type": "object",
+                "required": ["port"],
+                "properties": {"port": {"default": 80}},
+            },
+        ]
+        schema = {
+            "properties": {
+                "scalar": {"default": "off", "oneOf": branches},
+                "table": {"default": "invalid", "oneOf": branches},
+            }
+        }
+        outputs = self.assert_active_config(
+            schema, {"scalar": "off", "table": {"port": 80}}
+        )
+        reference = outputs["reference"].splitlines()
+        self.assertIn('# table = "invalid"', reference)
+        self.assertIn("# [scalar]", reference)
+        self.assertIn("# port = 80", reference)
+        self.assertIn("[table]", reference)
+
+    def test_constraints_prune_invalid_defaults_and_preserve_valid_siblings(self):
+        rows = [{"a.b": 1, "name": "first"}]
+        schema = {
+            "properties": {
+                "typed": {"type": "integer", "default": True},
+                "excluded": {"not": {"const": 1}, "default": 1},
+                "enum": {"enum": ["allowed"], "default": "other"},
+                "constant": {"const": 2, "default": 1},
+                "number": {"allOf": [{"minimum": 3}, {"maximum": 5}], "default": 2},
+                "text": {"minLength": 3, "default": "ab"},
+                "pattern": {"pattern": "^a", "default": "b"},
+                "uri": {"type": "string", "format": "uri", "default": "bad uri"},
+                "short": {"minItems": 1, "default": []},
+                "long": {"maxItems": 1, "default": [1, 2]},
+                "items": {"items": {"type": "string"}, "default": [0]},
+                "nulls": {"enum": [[None]], "default": [None]},
+                "small": {"minProperties": 2, "properties": {"x": {"default": 1}}},
+                "large": {"maxProperties": 0, "properties": {"x": {"default": 1}}},
+                "empty": {
+                    "default": {},
+                    "maxProperties": 0,
+                    "properties": {"x": {"default": 1}},
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {"required": ["name"]},
+                    "default": rows,
+                },
+                "value": {"type": "integer", "minimum": 2, "default": 2},
+            }
+        }
+        outputs = self.assert_active_config(
+            schema, {"rows": rows, "value": 2, "empty": {}}
+        )
+        self.assertIn("# default: [null]", outputs["reference"])
+
+    def test_numeric_equivalents_have_stable_toml_types(self):
+        fields = [field("value", default=1.0), field("value", default=1)]
+        args = "1", "tag", "url"
+        for mode in ("default", "reference"):
+            first = generate_toml(*args, fields, mode)
+            self.assertEqual(first, generate_toml(*args, fields[::-1], mode))
+            self.assertEqual(tomllib.loads(first), {"value": 1})
+
+    def test_rejects_unsatisfied_root_requirements(self):
+        schema = {"required": ["name"], "properties": {"name": {"type": "string"}}}
+        for mode in ("default", "reference"):
+            with self.assertRaisesRegex(ValueError, "root.*name"):
+                generate_toml(
+                    "1", "tag", "url", normalize_schema(schema), mode, schema=schema
+                )
+
     def test_preserves_literal_keys_and_table_segments(self) -> None:
         key = "hide_gpt-5.1-codex-max_migration_prompt"
         schema = {

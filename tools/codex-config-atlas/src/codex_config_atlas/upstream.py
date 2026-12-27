@@ -236,7 +236,7 @@ def preflight_candidate_version(
         fields = normalize_schema(schema)
         for mode in ("default", "reference"):
             forward = generate_toml(
-                version, entry.tag, metadata["schemaUrl"], fields, mode
+                version, entry.tag, metadata["schemaUrl"], fields, mode, schema=schema
             )
             reverse = generate_toml(
                 version,
@@ -244,6 +244,7 @@ def preflight_candidate_version(
                 metadata["schemaUrl"],
                 list(reversed(fields)),
                 mode,
+                schema=schema,
             )
             if forward != reverse:
                 raise SchemaCompatibilityError(

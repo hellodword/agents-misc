@@ -584,6 +584,7 @@ def _handle_gen_toml(args: argparse.Namespace) -> int:
             metadata["schemaUrl"],
             normalize_schema(schema),
             args.mode,
+            schema=schema,
         )
     _write_output(output, args.out)
     return 0
@@ -638,7 +639,7 @@ def _handle_build_data(args: argparse.Namespace) -> int:
         schemas_dir=_schemas_dir_from_args(args),
         current_version=args.current_version,
         min_version=args.min_version,
-        out_dir=Path(args.out).resolve(),
+        out_dir=Path(args.out),
     )
     return 0
 
@@ -647,7 +648,7 @@ def _handle_build_site(args: argparse.Namespace) -> int:
     build_site(
         static_dir=Path(args.static).resolve(),
         data_dir=Path(args.data).resolve(),
-        out_dir=Path(args.out).resolve(),
+        out_dir=Path(args.out),
     )
     return 0
 

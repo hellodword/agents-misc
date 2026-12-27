@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
-from tomlkit import item as toml_item
 from tomlkit import key as toml_key
 from tomlkit.exceptions import ConvertError, InvalidStringError
 
-from .json_value import canonical_json_key, canonical_json_value
+from .active_defaults import active_default_paths
+from .json_value import canonical_json_key
+from .toml_example import is_toml_value
+from .toml_example import toml_literal as _toml_literal
 
 
 def _header(version: str, tag: str, schema_url: str, mode: str) -> list[str]:
@@ -33,14 +36,10 @@ def _type_label(field: dict[str, Any]) -> str:
     return " | ".join(types) if types else "unknown"
 
 
-def _toml_literal(value: Any) -> str:
-    return toml_item(canonical_json_value(value)).as_string()
-
-
 def _placeholder_value(field: dict[str, Any]) -> Any:
-    enum_values = field.get("enum") or []
-    if enum_values:
-        return enum_values[0]
+    for value in field.get("enum") or []:
+        if is_toml_value(value):
+            return value
 
     types = field.get("types") or []
     if "string" in types:
@@ -54,11 +53,6 @@ def _placeholder_value(field: dict[str, Any]) -> Any:
     if "array" in types:
         return ["..."]
     return "..."
-
-
-def _render_assignment(key: str, value: Any, commented: bool) -> str:
-    assignment = f"{key} = {_toml_literal(value)}"
-    return f"# {assignment}" if commented else assignment
 
 
 def _render_default_note(field: dict[str, Any]) -> list[str]:
@@ -75,7 +69,8 @@ def _render_default_note(field: dict[str, Any]) -> list[str]:
 
 
 def _merge_field_group(group: list[dict[str, Any]]) -> dict[str, Any]:
-    ordered = sorted(group, key=canonical_json_key)
+    # JSON equality groups 1 and 1.0 together, but TOML distinguishes them.
+    ordered = sorted(group, key=lambda field: json.dumps(field, sort_keys=True))
     merged = deepcopy(ordered[0])
     merged["types"] = sorted(
         {value for field in ordered for value in field.get("types") or []}
@@ -109,7 +104,11 @@ def _leaf_fields(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for field in fields:
         if field["kind"] in {"table", "map"}:
-            continue
+            # An explicit empty object or the scalar form of a union can be
+            # an assignment itself. Nonempty tables are built from their leaves.
+            value = field.get("default")
+            if value is None or (isinstance(value, dict) and value):
+                continue
         groups[tuple(field["renderTomlParts"])].append(field)
     return [_merge_field_group(groups[path]) for path in sorted(groups)]
 
@@ -120,18 +119,35 @@ def generate_toml(
     schema_url: str,
     fields: list[dict[str, Any]],
     mode: str,
+    *,
+    schema: dict[str, Any] | None = None,
 ) -> str:
     if mode not in {"default", "reference"}:
         raise ValueError(f"unsupported TOML generation mode: {mode}")
 
-    header = _header(version, tag, schema_url, mode)
-    sections: dict[str, list[list[str]]] = defaultdict(list)
+    leaves = _leaf_fields(fields)
+    literals = {}
+    defaults = {}
+    for field in leaves:
+        if field["hasDefault"]:
+            path = tuple(field["renderTomlParts"])
+            try:
+                literals[path] = _toml_literal(field["default"])
+            except (ValueError, ConvertError, InvalidStringError):
+                continue
+            defaults[path] = field["default"]
+    active = active_default_paths(defaults, schema)
 
-    for field in _leaf_fields(fields):
-        if mode == "default" and not field["hasDefault"]:
+    sections: dict[str, list[list[str]]] = defaultdict(list)
+    active_sections = set()
+    for field in leaves:
+        path = tuple(field["renderTomlParts"])
+        if mode == "default" and (
+            not field["hasDefault"] or (path in literals and path not in active)
+        ):
             continue
 
-        *parents, name = field["renderTomlParts"]
+        *parents, name = path
         section = toml_key(parents).as_string() if parents else ""
         key = toml_key(name).as_string()
         lines: list[str] = []
@@ -143,29 +159,20 @@ def generate_toml(
                 values = ", ".join(canonical_json_key(value) for value in field["enum"])
                 lines.append(f"# enum: {values}")
 
-        if field["hasDefault"]:
-            default = field["default"]
-            try:
-                lines.append(_render_assignment(key, default, commented=False))
-            except (ConvertError, InvalidStringError):
-                if mode == "default":
-                    lines.extend(_render_default_note(field))
-                else:
-                    lines.extend(_render_default_note(field))
-                    lines.append(
-                        _render_assignment(
-                            key, _placeholder_value(field), commented=True
-                        )
-                    )
+        if path in active:
+            active_sections.add(section)
+            lines.append(f"{key} = {literals[path]}")
+        elif path in literals:
+            lines.append(f"# {key} = {literals[path]}")
         else:
-            placeholder = _placeholder_value(field)
-            lines.append(
-                _render_assignment(key, placeholder, commented=(mode == "reference"))
-            )
+            if field["hasDefault"]:
+                lines.extend(_render_default_note(field))
+            if mode == "reference":
+                lines.append(f"# {key} = {_toml_literal(_placeholder_value(field))}")
 
         sections[section].append(lines)
 
-    output = header[:]
+    output = _header(version, tag, schema_url, mode)
     if not sections:
         output.extend(["", "# This schema does not declare TOML defaults."])
         return "\n".join(output) + "\n"
@@ -174,7 +181,8 @@ def generate_toml(
     for section in ordered_sections:
         output.append("")
         if section:
-            output.append(f"[{section}]")
+            prefix = "" if section in active_sections else "# "
+            output.append(f"{prefix}[{section}]")
             output.append("")
         for block in sections[section]:
             output.extend(block)
