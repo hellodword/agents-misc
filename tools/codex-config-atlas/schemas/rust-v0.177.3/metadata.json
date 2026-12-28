@@ -1,0 +1,9 @@
+{
+  "commitSha": "58a34cdec07973026e933ce8ee6d436df11d22b9",
+  "fetchedAt": "2026-12-28T12:48:32Z",
+  "schemaFile": "codex-rs/core/config.schema.json",
+  "schemaSha256": "sha256:0b12ffb2a8b29e3e9b9f92f222690fbe92c566d1c122854932ccfd8d62dc2e8f",
+  "schemaUrl": "https://raw.githubusercontent.com/openai/codex/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/core/config.schema.json",
+  "tag": "rust-v0.177.3",
+  "version": "0.177.3"
+}

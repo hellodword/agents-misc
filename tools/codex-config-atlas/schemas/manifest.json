@@ -444,6 +444,72 @@
       "schemaPath": "rust-v0.172.0/config.schema.json",
       "tag": "rust-v0.172.0",
       "version": "0.172.0"
+    },
+    {
+      "metadataPath": "rust-v0.173.0/metadata.json",
+      "schemaPath": "rust-v0.173.0/config.schema.json",
+      "tag": "rust-v0.173.0",
+      "version": "0.173.0"
+    },
+    {
+      "metadataPath": "rust-v0.174.0/metadata.json",
+      "schemaPath": "rust-v0.174.0/config.schema.json",
+      "tag": "rust-v0.174.0",
+      "version": "0.174.0"
+    },
+    {
+      "metadataPath": "rust-v0.175.0/metadata.json",
+      "schemaPath": "rust-v0.175.0/config.schema.json",
+      "tag": "rust-v0.175.0",
+      "version": "0.175.0"
+    },
+    {
+      "metadataPath": "rust-v0.176.1/metadata.json",
+      "schemaPath": "rust-v0.176.1/config.schema.json",
+      "tag": "rust-v0.176.1",
+      "version": "0.176.1"
+    },
+    {
+      "metadataPath": "rust-v0.177.0/metadata.json",
+      "schemaPath": "rust-v0.177.0/config.schema.json",
+      "tag": "rust-v0.177.0",
+      "version": "0.177.0"
+    },
+    {
+      "metadataPath": "rust-v0.177.1/metadata.json",
+      "schemaPath": "rust-v0.177.1/config.schema.json",
+      "tag": "rust-v0.177.1",
+      "version": "0.177.1"
+    },
+    {
+      "metadataPath": "rust-v0.177.3/metadata.json",
+      "schemaPath": "rust-v0.177.3/config.schema.json",
+      "tag": "rust-v0.177.3",
+      "version": "0.177.3"
+    },
+    {
+      "metadataPath": "rust-v0.177.4/metadata.json",
+      "schemaPath": "rust-v0.177.4/config.schema.json",
+      "tag": "rust-v0.177.4",
+      "version": "0.177.4"
+    },
+    {
+      "metadataPath": "rust-v0.178.0/metadata.json",
+      "schemaPath": "rust-v0.178.0/config.schema.json",
+      "tag": "rust-v0.178.0",
+      "version": "0.178.0"
+    },
+    {
+      "metadataPath": "rust-v0.179.0/metadata.json",
+      "schemaPath": "rust-v0.179.0/config.schema.json",
+      "tag": "rust-v0.179.0",
+      "version": "0.179.0"
+    },
+    {
+      "metadataPath": "rust-v0.180.0/metadata.json",
+      "schemaPath": "rust-v0.180.0/config.schema.json",
+      "tag": "rust-v0.180.0",
+      "version": "0.180.0"
     }
   ]
 }
