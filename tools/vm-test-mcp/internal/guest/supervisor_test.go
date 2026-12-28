@@ -19,8 +19,6 @@ type fakeChild struct {
 	done    chan struct{}
 	drained chan struct{}
 	once    sync.Once
-	in      io.Reader
-	out     io.Writer
 }
 
 func TestLaunchAndPipeDeliveryHaveSeparateConfirmation(t *testing.T) {
@@ -35,9 +33,7 @@ func TestLaunchAndPipeDeliveryHaveSeparateConfirmation(t *testing.T) {
 		done <- run(context.Background(), root, request, func(ctx context.Context, spec wire.CommandSpec, in *os.File, out, errout io.Writer) (Child, error) {
 			close(launchEntered)
 			<-allowLaunch
-			child := &fakeChild{done: make(chan struct{}), drained: make(chan struct{})}
-			go func() { defer close(child.drained); <-allowRead; _, _ = io.Copy(out, in); _ = child.Kill(ctx) }()
-			return child, nil
+			return fakeLaunch(in, out, allowRead)
 		})
 	}()
 	<-launchEntered
@@ -114,20 +110,35 @@ func (p *fakeChild) Drain(ctx context.Context) error {
 	}
 }
 func (p *fakeChild) Close() error { return p.Kill(context.Background()) }
-func fakeLaunch(_ context.Context, _ wire.CommandSpec, in *os.File, out, errout io.Writer) (Child, error) {
-	p := &fakeChild{done: make(chan struct{}), drained: make(chan struct{}), in: in, out: out}
-	go func() { defer close(p.drained); io.Copy(out, in); p.Kill(context.Background()) }()
+func fakeLaunch(in *os.File, out io.Writer, allowRead <-chan struct{}) (Child, error) {
+	reader, err := duplicateStdin(in)
+	if err != nil {
+		return nil, err
+	}
+	p := &fakeChild{done: make(chan struct{}), drained: make(chan struct{})}
+	go func() {
+		defer close(p.drained)
+		defer reader.Close()
+		if allowRead != nil {
+			<-allowRead
+		}
+		io.Copy(out, reader)
+		p.Kill(context.Background())
+	}()
 	return p, nil
 }
 func TestOrderedInputEOFAndIndependentCancellation(t *testing.T) {
 	root := t.TempDir()
+	launch := func(_ context.Context, _ wire.CommandSpec, in *os.File, out, _ io.Writer) (Child, error) {
+		return fakeLaunch(in, out, nil)
+	}
 	ids := []string{wire.ID(), wire.ID()}
 	done := make([]chan error, 2)
 	for i, id := range ids {
 		req := filepath.Join(root, id+".json")
 		os.WriteFile(req, wire.JSON(wire.CommandSpec{ID: id, Argv: []string{"synthetic"}}), 0600)
 		done[i] = make(chan error, 1)
-		go func() { done[i] <- run(context.Background(), root, req, fakeLaunch) }()
+		go func() { done[i] <- run(context.Background(), root, req, launch) }()
 	}
 	wait := func(id string, want string) {
 		t.Helper()

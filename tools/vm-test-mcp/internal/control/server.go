@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -871,13 +872,34 @@ func (s *Server) openRelay(ctx context.Context, t *Task, r *Runtime, e *Endpoint
 		sources = append(sources, netip.MustParsePrefix(cidr))
 	}
 	relay, err := OpenRelay(r.ctx, ec.Protocol, s.cfg.VirtualBox.Network.Listen, ec.HostPort, fmt.Sprintf("127.0.0.1:%d", ec.LoopbackPort), sources)
-	if err != nil {
-		return err
+	if err == nil {
+		s.mu.Lock()
+		// Recovery confirms its replacement lease after restoring all relays.
+		restoring := tc.lab().Network == "pending" && t.lab().Network == "pending"
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case t.Terminal() || !e.publishRequested():
+			err = wire.Fail("invalid_state", "Lab or endpoint closed during publication")
+		case !restoring && (t.State != "running" || t.lab().Network != "ready"):
+			err = wire.Fail("network_degraded", "Network changed during endpoint publication")
+		case !restoring && !time.Now().Before(t.lab().NetworkLeaseExpires):
+			err = wire.Fail("network_lease_expired", "Network lease expired during endpoint publication")
+		default:
+			r.relays[e.ID] = relay
+			if !restoring {
+				e.State = "open"
+				s.save(t)
+			}
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+		relay.Close()
 	}
-	s.mu.Lock()
-	r.relays[e.ID] = relay
-	s.mu.Unlock()
-	return nil
+	cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return errors.Join(s.backend.Endpoint(cleanup, tc, ec, false), err)
 }
 func (s *Server) readLog(name string, offset int64, limit int) (any, error) {
 	limit, e := window(offset, limit)

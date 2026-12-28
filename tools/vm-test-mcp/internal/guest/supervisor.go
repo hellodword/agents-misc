@@ -254,7 +254,6 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 	if err != nil {
 		return failStart(err)
 	}
-	defer stdinR.Close()
 	defer stdinW.Close()
 	startCtx, stopStart := context.WithTimeout(ctx, limits.start)
 	defer stopStart()
@@ -266,6 +265,7 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 	abandoned := make(chan struct{})
 	go func() {
 		child, err := start(startCtx, spec, stdinR, stdout, stderr)
+		_ = stdinR.Close()
 		select {
 		case launched <- launchResult{child, err}:
 		case <-abandoned:
@@ -281,6 +281,7 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 		child, err = result.child, result.err
 	case <-startCtx.Done():
 		close(abandoned)
+		_ = stdinR.Close()
 		return failStart(startCtx.Err())
 	}
 	if err != nil {
@@ -296,12 +297,17 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 	defer child.Close()
 	type exitResult struct {
 		processExit
-		err error
+		err       error
+		at        time.Time
+		cancelled bool
 	}
 	exit := make(chan exitResult, 1)
 	waitCtx, stopWait := context.WithCancel(context.Background())
 	defer stopWait()
-	go func() { result, e := child.Wait(waitCtx); exit <- exitResult{result, e} }()
+	go func() {
+		result, e := child.Wait(waitCtx)
+		exit <- exitResult{result, e, time.Now(), ctx.Err() == context.Canceled}
+	}()
 	inputCtx, stopInput := context.WithCancel(ctx)
 	defer stopInput()
 	progress := &inputProgress{}
@@ -327,9 +333,14 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 				result = &r
 				break waiting
 			case <-ctx.Done():
-				reason = "supervisor_cancelled"
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					reason = "timeout"
+				select {
+				case r := <-exit:
+					result = &r
+				default:
+					reason = "supervisor_cancelled"
+					if ctx.Err() == context.DeadlineExceeded {
+						reason = "timeout"
+					}
 				}
 				break waiting
 			case err := <-inputDone:
@@ -353,8 +364,14 @@ func supervise(parent context.Context, root, request string, start launchFunc, l
 		}
 		tick.Stop()
 	}
+	if result != nil {
+		if result.cancelled {
+			reason = "supervisor_cancelled"
+		} else if d, ok := ctx.Deadline(); ok && !result.at.Before(d) {
+			reason = "timeout"
+		}
+	}
 	stopInput()
-	_ = stdinR.Close()
 	_ = stdinW.Close()
 	status.Stage = "stopping"
 	status.Termination = &wire.Termination{Reason: reason, Requested: time.Now().UTC(), Source: "guest_supervisor"}

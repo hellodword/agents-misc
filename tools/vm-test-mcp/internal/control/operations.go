@@ -615,7 +615,27 @@ func (s *Server) action(id NodeID, a NodeAction) (any, error) {
 		s.mu.Unlock()
 		return nil, err
 	}
-	if oneOf(a.Action, "start", "shutdown", "reboot", "poweroff", "pause", "resume", "reset") {
+	c := a.Capture
+	if c != nil {
+		if t.State != "running" {
+			s.mu.Unlock()
+			return nil, wire.Fail("invalid_state", "A running lab is required")
+		}
+		for _, x := range t.lab().Captures {
+			if x.NodeID == c.NodeID && x.Kind == c.Kind && x.State != "stopped" {
+				s.mu.Unlock()
+				return nil, wire.Fail("conflict", "Capture already running")
+			}
+		}
+		t.lab().Captures = append(t.lab().Captures, c)
+		if err = s.db.Save(context.Background(), t); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		a.Capture = clone(c)
+	}
+	isPower := oneOf(a.Action, "start", "shutdown", "reboot", "poweroff", "pause", "resume", "reset")
+	if isPower {
 		power := "running"
 		if a.Action == "shutdown" || a.Action == "poweroff" {
 			power = "poweroff"
@@ -653,28 +673,47 @@ func (s *Server) action(id NodeID, a NodeAction) (any, error) {
 		s.mu.Unlock()
 	}
 	raw, err := s.backend.Action(ctx, tc, nc, a)
-	if err != nil {
-		return nil, err
-	}
 	var value any
-	if len(raw) > 0 {
-		if err = json.Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
+	if err == nil && len(raw) > 0 {
+		err = json.Unmarshal(raw, &value)
 	}
 	s.mu.Lock()
-	if n.Expected != nil && n.Expected.RequestID == a.RequestID && a.RequestID != "" {
-		now := time.Now().UTC()
-		n.Expected.Dispatched = &now
+	defer s.mu.Unlock()
+	if c != nil {
+		if err != nil {
+			c.State = "start_uncertain"
+			s.save(t)
+		}
+		return clone(c), err
 	}
-	if a.Action == "network_link" {
+	if err != nil {
+		if isPower {
+			n.Expected = nil
+			s.save(t)
+		}
+		return nil, err
+	}
+	if isPower {
+		n.Expected.Dispatched = new(time.Now().UTC())
+	}
+	switch a.Action {
+	case "media_camera":
+		n.Media.Camera = ""
+		if a.Enabled {
+			n.Media.Camera = a.Device
+		}
+	case "media_audio_input":
+		n.Media.AudioInput = a.Enabled
+	case "media_audio_output":
+		n.Media.AudioOutput = a.Enabled
+	case "network_link":
 		n.Link = a.Enabled
-	}
-	if a.Action == "display" && a.AutoResize != nil {
-		n.AutoResize = *a.AutoResize
+	case "display":
+		if a.AutoResize != nil {
+			n.AutoResize = *a.AutoResize
+		}
 	}
 	s.save(t)
-	s.mu.Unlock()
 	return value, nil
 }
 
@@ -970,12 +1009,10 @@ func (s *Server) createEndpoint(a EndpointRequest, id string) (any, error) {
 		e = s.openRelay(ctx, t, r, entry)
 	}
 	s.mu.Lock()
-	if e == nil {
-		entry.State = "open"
-	} else {
+	if e != nil && entry.State == "opening" {
 		entry.State = "suspended"
+		s.save(t)
 	}
-	s.save(t)
 	result := clone(entry)
 	s.mu.Unlock()
 	if e != nil {
@@ -1076,7 +1113,6 @@ func (s *Server) media(a MediaRequest) (any, error) {
 	p := s.cfg.VirtualBox.Templates[n.Template]
 	s.mu.Unlock()
 	allow := false
-	device := a.Camera
 	switch a.Device {
 	case "camera":
 		_, allow = p.Cameras[a.Camera]
@@ -1091,25 +1127,7 @@ func (s *Server) media(a MediaRequest) (any, error) {
 	if !allow {
 		return nil, wire.Fail("policy_denied", "Media device is not allowed")
 	}
-	result, err := s.action(a.NodeID, NodeAction{Action: "media_" + a.Device, Enabled: a.Enabled, Device: device})
-	if err == nil {
-		s.mu.Lock()
-		switch a.Device {
-		case "camera":
-			if a.Enabled {
-				n.Media.Camera = a.Camera
-			} else {
-				n.Media.Camera = ""
-			}
-		case "audio_input":
-			n.Media.AudioInput = a.Enabled
-		case "audio_output":
-			n.Media.AudioOutput = a.Enabled
-		}
-		s.save(t)
-		s.mu.Unlock()
-	}
-	return result, err
+	return s.action(a.NodeID, NodeAction{Action: "media_" + a.Device, Enabled: a.Enabled, Device: a.Camera})
 }
 func (s *Server) pendingPurge(executionID string) error {
 	if s.purging[executionID] {
@@ -1332,37 +1350,8 @@ func (s *Server) startCapture(a CaptureRequest, id string) (any, error) {
 	if !oneOf(a.Kind, "video", "nic", "metrics") {
 		return nil, wire.Fail("invalid_argument", "Invalid capture kind")
 	}
-	s.mu.Lock()
-	t, _, e := s.running(a.TaskID.TaskID)
-	if e != nil {
-		s.mu.Unlock()
-		return nil, e
-	}
-	if _, e = t.Node(a.NodeID.NodeID); e != nil {
-		s.mu.Unlock()
-		return nil, e
-	}
-	for _, x := range t.lab().Captures {
-		if x.NodeID == a.NodeID.NodeID && x.Kind == a.Kind && x.State != "stopped" {
-			s.mu.Unlock()
-			return nil, wire.Fail("conflict", "Capture already running")
-		}
-	}
 	c := &Capture{ID: id, NodeID: a.NodeID.NodeID, Kind: a.Kind, State: "running"}
-	t.lab().Captures = append(t.lab().Captures, c)
-	e = s.db.Save(context.Background(), t)
-	s.mu.Unlock()
-	if e != nil {
-		return nil, e
-	}
-	_, e = s.action(a.NodeID, NodeAction{Action: "capture_start", Capture: clone(c)})
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e != nil {
-		c.State = "start_uncertain"
-	}
-	s.save(t)
-	return clone(c), e
+	return s.action(a.NodeID, NodeAction{Action: "capture_start", Capture: c})
 }
 func (s *Server) stopCapture(ctx context.Context, t *Task, r *Runtime, id string, cleaning bool) error {
 	s.mu.Lock()
@@ -1378,6 +1367,13 @@ func (s *Server) stopCapture(ctx context.Context, t *Task, r *Runtime, id string
 		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
+	lock := s.nodeLock(r, c.NodeID)
+	if err := lockContext(ctx, lock); err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	s.mu.Lock()
 	if c.State == "stopped" {
 		s.mu.Unlock()
 		return nil
@@ -1385,12 +1381,7 @@ func (s *Server) stopCapture(ctx context.Context, t *Task, r *Runtime, id string
 	n, _ := t.Node(c.NodeID)
 	snapshot, nc, cc := clone(t), clone(n), clone(c)
 	s.mu.Unlock()
-	lock := s.nodeLock(r, n.ID)
-	if err := lockContext(ctx, lock); err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	a := &Artifact{ID: wire.ID(), Name: "capture-" + c.Kind, Created: time.Now().UTC()}
+	a := &Artifact{ID: wire.ID(), Name: "capture-" + cc.Kind, Created: time.Now().UTC()}
 	a.Path = path.Join("tasks", t.ID, "artifacts", a.ID)
 	_ = s.root.MkdirAll(path.Dir(a.Path), 0700)
 	_, e := s.backend.Action(ctx, snapshot, nc, NodeAction{Action: "capture_stop", Capture: cc, Local: path.Join(s.root.Path, a.Path)})

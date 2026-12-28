@@ -65,39 +65,29 @@ func OpenRelay(parent context.Context, proto, listen string, port int, target st
 					c.Close()
 					continue
 				}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					defer func() { <-sem }()
-					defer c.Close()
 					up, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", target)
 					if e != nil {
+						c.Close()
 						return
 					}
-					defer up.Close()
-					done := make(chan struct{})
-					defer close(done)
-					go func() {
-						select {
-						case <-ctx.Done():
-							c.Close()
-							up.Close()
-						case <-done:
+					closeBoth := func() { c.Close(); up.Close() }
+					defer closeBoth()
+					stop := context.AfterFunc(ctx, closeBoth)
+					defer stop()
+					forward := func(dst, src net.Conn) {
+						if _, err := io.Copy(dst, src); err != nil {
+							closeBoth()
+						} else if tcp, ok := dst.(*net.TCPConn); ok {
+							tcp.CloseWrite()
 						}
-					}()
-					copyDone := make(chan struct{})
-					go func() {
-						io.Copy(up, c)
-						if t, ok := up.(*net.TCPConn); ok {
-							t.CloseWrite()
-						}
-						close(copyDone)
-					}()
-					io.Copy(c, up)
-					c.Close()
-					up.Close()
-					<-copyDone
-				}()
+					}
+					var copies sync.WaitGroup
+					copies.Go(func() { forward(up, c) })
+					forward(c, up)
+					copies.Wait()
+				})
 			}
 		}()
 	} else {

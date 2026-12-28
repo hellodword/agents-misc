@@ -64,13 +64,18 @@ func run() int {
 	}
 	defer listener.Close()
 	server := w.HTTPServer()
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		c, done := context.WithTimeout(context.Background(), 10*time.Second)
 		defer done()
 		_ = server.Shutdown(c)
 	}()
-	if e = server.Serve(listener); e != nil && !errors.Is(e, http.ErrServerClosed) {
+	e = server.Serve(listener)
+	cancel()
+	<-stopped
+	if e != nil && !errors.Is(e, http.ErrServerClosed) {
 		slog.Error("worker failed", "error", e)
 		return 1
 	}

@@ -17,6 +17,14 @@ import (
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/wire"
 )
 
+func duplicateStdin(in *os.File) (*os.File, error) {
+	fd, err := syscall.Dup(int(in.Fd()))
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), in.Name()), nil
+}
+
 func TestLinuxProcessGroupOwnershipAndPopulation(t *testing.T) {
 	id := wire.ID()
 	unit := "vm-test-supervisor-" + id + ".service"

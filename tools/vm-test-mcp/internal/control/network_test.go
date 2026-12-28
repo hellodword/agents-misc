@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/network"
@@ -160,9 +161,10 @@ func TestHeartbeatCannotRenewAcrossLeaseDeadline(t *testing.T) {
 
 type endpointPolicyBackend struct {
 	*heartbeatBackend
-	entries   []network.Entry
-	opened    int
-	failClose bool
+	entries    []network.Entry
+	opened     int
+	onEndpoint func(bool)
+	failClose  bool
 }
 
 func (b *endpointPolicyBackend) Network(ctx context.Context, task *Task, protected []string, recover bool) (string, error) {
@@ -170,12 +172,31 @@ func (b *endpointPolicyBackend) Network(ctx context.Context, task *Task, protect
 	return b.heartbeatBackend.Network(ctx, task, protected, recover)
 }
 func (b *endpointPolicyBackend) Endpoint(_ context.Context, _ *Task, _ *Endpoint, open bool) error {
+	if b.onEndpoint != nil {
+		b.onEndpoint(open)
+	}
 	if open {
 		b.opened++
 	} else if b.failClose {
 		return wire.Fail("backend_error", "NAT release failed")
 	}
 	return nil
+}
+
+func TestEndpointOpenRollsBackExpiredLease(t *testing.T) {
+	s, task, r, backend := networkFixture(t)
+	var released bool
+	s.backend = &endpointPolicyBackend{heartbeatBackend: backend, onEndpoint: func(open bool) {
+		if open {
+			task.lab().NetworkLeaseExpires = time.Now()
+		}
+		released = !open
+	}}
+	node := NodeID{TaskID: TaskID{task.ID}, NodeID: task.lab().Nodes[0].ID}
+	_, err := s.createEndpoint(EndpointRequest{NodeChange: NodeChange{NodeID: node}, Protocol: "tcp", Port: 8080}, wire.ID())
+	if err == nil || wire.Safe(err).Code != "network_lease_expired" || !released || len(r.relays) != 0 || task.lab().Endpoints[0].State != "suspended" {
+		t.Fatal(err, released, task.Public())
+	}
 }
 
 func TestEndpointCloseExcludesPublicationDuringRecovery(t *testing.T) {
@@ -312,25 +333,21 @@ func TestOneLateHeartbeatPreservesLeaseAndReconcilesWithoutRecovery(t *testing.T
 }
 
 func TestHeartbeatLockAndExecutionShareOneDeadline(t *testing.T) {
-	s, task, r, f := networkFixture(t)
-	lock := s.nodeLock(r, "network")
-	lock.Lock()
-	released := make(chan struct{})
-	go func() {
-		defer close(released)
-		time.Sleep(50 * time.Millisecond)
-		lock.Unlock()
-	}()
-	f.mode.Store(1)
-	ctx, cancel := context.WithTimeout(r.ctx, 80*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	s.heartbeatNetwork(ctx, task, r)
-	<-released
-	a := task.lab().NetworkObservation
-	if time.Since(started) > 300*time.Millisecond || a.BudgetMS > 80 || a.LockWaitMS < 40 || a.ExecutionMS > 80 || task.lab().Network != "suspect" {
-		t.Fatal("lock and execution got independent timeout budgets", a, time.Since(started), task.lab().Network)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, task, r, f := networkFixture(t)
+		lock := s.nodeLock(r, "network")
+		lock.Lock()
+		time.AfterFunc(45*time.Millisecond, lock.Unlock)
+		f.mode.Store(1)
+		ctx, cancel := context.WithTimeout(r.ctx, 80*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		s.heartbeatNetwork(ctx, task, r)
+		a := task.lab().NetworkObservation
+		if time.Since(started) != 80*time.Millisecond || a.BudgetMS != 80 || a.LockWaitMS < 45 || a.ExecutionMS == 0 || a.LockWaitMS+a.ExecutionMS != 80 || task.lab().Network != "suspect" {
+			t.Fatal("lock and execution got independent timeout budgets", a, time.Since(started), task.lab().Network)
+		}
+	})
 }
 
 func TestLeaseExpiryAndIdentityFailureRequireExplicitRecovery(t *testing.T) {

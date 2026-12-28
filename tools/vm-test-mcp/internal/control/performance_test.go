@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hellodword/agents-misc/vm-test-mcp/internal/hostexec"
@@ -34,35 +35,36 @@ func TestGuestCallSeparatesCapacityWaitFromExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := task.lab().Nodes[0]
-	slots := make(chan struct{}, 4)
-	for range 4 {
+	synctest.Test(t, func(t *testing.T) {
+		slots := make(chan struct{}, 4)
+		for range 4 {
+			slots <- struct{}{}
+		}
+		b.guestSlots.Store(n.UUID, slots)
+		time.AfterFunc(50*time.Millisecond, func() { <-slots })
+		start := time.Now()
+		_, err := b.guestCaptured(context.Background(), task, n, "run", "private-argv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := s.performance.Window(start, time.Now())
+		if len(w.Calls) != 1 || w.Calls[0].WaitUS != 50000 || w.Calls[0].ExecutionUS != 20000 || w.Calls[0].UserUS != nil {
+			t.Fatal(w)
+		}
+		raw, _ := json.Marshal(w)
+		if strings.Contains(string(raw), "private-argv") || strings.Contains(string(raw), "output must") {
+			t.Fatal(string(raw))
+		}
+		// A timed-out slot never claims that a subprocess executed.
 		slots <- struct{}{}
-	}
-	b.guestSlots.Store(n.UUID, slots)
-	go func() { time.Sleep(50 * time.Millisecond); <-slots }()
-	start := time.Now()
-	_, err := b.guestCaptured(context.Background(), task, n, "run", "private-argv")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := s.performance.Window(start, time.Now())
-	if len(w.Calls) != 1 || w.Calls[0].WaitUS < 40000 || w.Calls[0].ExecutionUS < 15000 || w.Calls[0].ExecutionUS > 250000 || w.Calls[0].UserUS != nil {
-		t.Fatal(w)
-	}
-	raw, _ := json.Marshal(w)
-	if strings.Contains(string(raw), "private-argv") || strings.Contains(string(raw), "output must") {
-		t.Fatal(string(raw))
-	}
-	// A timed-out slot never claims that a subprocess executed.
-	slots <- struct{}{}
-	ctx, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer stop()
-	start = time.Now()
-	_, err = b.guestCaptured(ctx, task, n, "run")
-	w = s.performance.Window(start, time.Now())
-	if err == nil || len(w.Calls) != 1 || w.Calls[0].ExecutionUS != 0 || !w.Calls[0].Failed || w.Calls[0].WaitUS < 15000 {
-		t.Fatal(w, err)
-	}
+		ctx, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer stop()
+		_, err = b.guestCaptured(ctx, task, n, "run")
+		w = s.performance.Window(start, time.Now())
+		if err == nil || len(w.Calls) != 2 || w.Calls[1].ExecutionUS != 0 || !w.Calls[1].Failed || w.Calls[1].WaitUS != 20000 {
+			t.Fatal(w, err)
+		}
+	})
 }
 
 func TestFaultWindowSurvivesReleaseAndDoesNotResurrectPurgedEvidence(t *testing.T) {

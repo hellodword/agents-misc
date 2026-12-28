@@ -18,6 +18,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func duplicateStdin(in *os.File) (*os.File, error) {
+	var h windows.Handle
+	p := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(p, windows.Handle(in.Fd()), p, &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), in.Name()), nil
+}
+
 func TestWindowsProcessFixture(t *testing.T) {
 	mode := os.Getenv("VM_TEST_WINDOWS_FIXTURE")
 	if mode == "" {

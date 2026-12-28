@@ -62,6 +62,7 @@ def install(Driver):
     directory = Path(os.environ.pop("VM_TEST_EVIDENCE"))
     run_id = os.environ.pop("VM_TEST_RUN_ID")
     lock = threading.RLock()
+    foreground = threading.Event()
     collected = threading.Event()
     capture_started = False
     receipt = {
@@ -149,6 +150,8 @@ def install(Driver):
                 expect("guest", error="VM startup has not completed")
             elif not getattr(machine, "connected", False):
                 expect("guest", error="guest shell backdoor is not connected")
+            elif foreground.is_set():
+                expect("guest", error="test driver is using the guest shell backdoor")
             else:
                 expect("guest", lambda: run_guest(machine))
             return actions
@@ -235,14 +238,22 @@ def install(Driver):
         def script_started(driver):
             save(phase="script", test_started=True)
 
+        terminate = Driver.terminate_test
+
         def timeout(driver):
-            save(outcome="timed_out")
+            with lock:
+                if receipt["outcome"] != "unconfirmed":
+                    return
+                save(outcome="timed_out")
             capture(driver)
+            terminate(driver)
 
         def before_release(driver):
             timer = getattr(driver, "race_timer", None)
             if timer:
                 timer.cancel()
+                if timer is not threading.current_thread() and timer.is_alive():
+                    timer.join()
             capture(driver)
 
         def run_finished(driver):
@@ -258,8 +269,9 @@ def install(Driver):
         wrap("__init__", failure=initialization_failed)
         wrap("__enter__", success=lambda _: save(phase="ready"), failure=initialization_failed)
         wrap("test_script", before=script_started, failure=lambda _: failed("failed"))
-        wrap("run_tests", success=run_finished, failure=run_failed)
-        wrap("terminate_test", before=timeout)
+        wrap("run_tests", before=lambda _: foreground.set(), success=run_finished,
+             failure=run_failed, after=lambda _: foreground.clear())
+        Driver.terminate_test = timeout
         wrap("__exit__", before=before_release)
     except BaseException:
         failed("driver_failed")

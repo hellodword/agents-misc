@@ -67,17 +67,21 @@ func run() int {
 		return 0
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	server := s.HTTPServer()
 	s.Start()
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		_ = server.Shutdown(shutdown)
 	}()
 	slog.Info("VM Test MCP listening", "address", cfg.Service.Listen, "version", wire.Version)
-	if e = server.ListenAndServe(); e != nil && !errors.Is(e, http.ErrServerClosed) {
+	e = server.ListenAndServe()
+	cancel()
+	<-stopped
+	if e != nil && !errors.Is(e, http.ErrServerClosed) {
 		slog.Error("HTTP service failed", "error", e)
 		return 1
 	}
